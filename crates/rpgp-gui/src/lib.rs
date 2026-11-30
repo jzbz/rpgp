@@ -1731,6 +1731,7 @@ fn wire_sign_encrypt(ui: &AppWindow, state: &Shared) {
                 return;
             };
             let mut guard = lock(&state);
+            guard.se_input = None;
 
             // Anyone who can receive encrypted mail is a candidate recipient;
             // whatever is selected in the list starts ticked.
@@ -1847,6 +1848,7 @@ fn wire_sign_encrypt(ui: &AppWindow, state: &Shared) {
                             ui.set_busy(false);
                             match outcome {
                                 Ok(output) => {
+                                    lock(&state).se_input = None;
                                     ui.set_signenc_open(false);
                                     ui.set_status(
                                         format!("Wrote {}", shown_path(sandboxed, &output)).into(),
@@ -1897,7 +1899,7 @@ fn choose_se_input(ui: &AppWindow, state: &Shared, path: PathBuf) {
     // not modal and can answer during the run. The run takes its file from
     // here once its worker starts, so the file shown when Run was pressed is
     // the one it signs or encrypts only if nothing is taken in the meantime.
-    if refuse_while_busy(ui) {
+    if refuse_while_busy(ui) || !ui.get_signenc_open() {
         return;
     }
     let mut guard = lock(state);
@@ -2240,7 +2242,7 @@ fn choose_dv_input(ui: &AppWindow, state: &Shared, path: PathBuf, kind: InputKin
     // run. The files the dialog shows are the ones that run is reading, so
     // they stay as they are, and its verdict lands beside the files it is
     // about.
-    if refuse_while_busy(ui) {
+    if refuse_while_busy(ui) || !ui.get_verify_open() {
         return;
     }
     let mut guard = lock(state);
@@ -2263,7 +2265,7 @@ fn choose_dv_data(ui: &AppWindow, state: &Shared, path: PathBuf) {
     // verify, choosing another signed file left "Signature verified" and its
     // pills beside a file nothing had checked, with nothing on screen to say
     // which file they were about.
-    if refuse_while_busy(ui) {
+    if refuse_while_busy(ui) || !ui.get_verify_open() {
         return;
     }
     let mut guard = lock(state);
@@ -8208,6 +8210,8 @@ mod tests {
         );
 
         // Sign / Encrypt's picker is refused the same way.
+        ui.set_verify_open(false);
+        ui.invoke_open_sign_encrypt();
         choose_se_input(&ui, &state, release.clone());
         ui.set_busy(true);
         choose_se_input(&ui, &state, other);
@@ -10985,6 +10989,49 @@ mod tests {
                 .lookup(&bob.fingerprint().to_hex())
                 .is_err(),
             "certificate must not be imported behind an open dialog"
+        );
+    }
+
+    #[test]
+    fn reopening_sign_encrypt_clears_se_input_and_closed_dialog_pickers_are_ignored() {
+        i_slint_backend_testing::init_no_event_loop();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("certs.d"), dir.path().join("secrets")).unwrap();
+        let alice = generated("Alice <alice@example.org>").cert;
+        store.insert_secret(&alice).unwrap();
+        let state = state_for(store);
+        let ui = window_for(&state);
+
+        let file_a = dir.path().join("secret-a.txt");
+        let file_b = dir.path().join("secret-b.txt");
+        std::fs::write(&file_a, b"a").unwrap();
+        std::fs::write(&file_b, b"b").unwrap();
+
+        // 1. Reopening Sign / Encrypt must clear the prior session's se_input.
+        ui.invoke_open_sign_encrypt();
+        choose_se_input(&ui, &state, file_a.clone());
+        assert_eq!(lock(&state).se_input.as_deref(), Some(file_a.as_path()));
+        ui.set_signenc_open(false);
+        ui.invoke_open_sign_encrypt();
+        assert!(
+            lock(&state).se_input.is_none() && ui.get_se_input().is_empty(),
+            "reopening Sign / Encrypt must clear se_input from the prior session"
+        );
+
+        // 2. Late file-picker completions after the dialog closed must be ignored.
+        ui.set_signenc_open(false);
+        choose_se_input(&ui, &state, file_b.clone());
+        assert!(
+            lock(&state).se_input.is_none() && ui.get_se_input().is_empty(),
+            "choose_se_input must be ignored while Sign / Encrypt is closed"
+        );
+
+        ui.set_verify_open(false);
+        choose_dv_input(&ui, &state, file_a.clone(), InputKind::Message);
+        choose_dv_data(&ui, &state, file_b.clone());
+        assert!(
+            lock(&state).dv_input.is_none() && lock(&state).dv_data.is_none(),
+            "choose_dv_input and choose_dv_data must be ignored while Decrypt / Verify is closed"
         );
     }
 }
