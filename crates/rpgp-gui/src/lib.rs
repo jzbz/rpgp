@@ -5163,6 +5163,10 @@ fn land_survey(
     agent_keys: &std::collections::HashMap<String, rpgp_core::agent::AgentHolds>,
     damaged: &[String],
 ) {
+    if lock(state).reload_generation != generation {
+        return;
+    }
+
     if !agent_keys.is_empty() {
         // Of what the survey sets, only the signing key's card serial reaches a
         // row: CertRow carries card-serial, while the rest is read straight off
@@ -11032,6 +11036,50 @@ mod tests {
         assert!(
             lock(&state).dv_input.is_none() && lock(&state).dv_data.is_none(),
             "choose_dv_input and choose_dv_data must be ignored while Decrypt / Verify is closed"
+        );
+    }
+
+    #[test]
+    fn a_stale_agent_survey_does_not_overwrite_a_newer_reload() {
+        i_slint_backend_testing::init_no_event_loop();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("certs.d"), dir.path().join("secrets")).unwrap();
+        let alice = generated("Alice <alice@example.org>").cert;
+        let fp = alice.fingerprint().to_hex();
+        // Public cert only so `can_certify` starts false without an agent survey.
+        store.insert(&alice).unwrap();
+
+        let state = state_for(store);
+        let ui = window_for(&state);
+        assert!(!ui.get_can_certify(), "premise: no local certifying key");
+
+        // Advance reload_generation past generation 1.
+        let stale_gen = lock(&state).reload_generation;
+        lock(&state).reload_generation = stale_gen + 1;
+
+        let stale_survey = found(
+            &fp,
+            rpgp_core::agent::AgentHolds {
+                certify: agent_key(Some("D2760001240100000006")),
+                ..Default::default()
+            },
+        );
+        land_survey(&ui, &state, stale_gen, &stale_survey, &[]);
+
+        assert!(
+            !ui.get_can_certify(),
+            "a stale agent survey must not re-enable can_certify"
+        );
+        assert!(
+            lock(&state)
+                .all
+                .iter()
+                .find(|c| c.fingerprint == fp)
+                .unwrap()
+                .agent
+                .certify
+                .is_none(),
+            "a stale agent survey must not overwrite summary.agent"
         );
     }
 }
