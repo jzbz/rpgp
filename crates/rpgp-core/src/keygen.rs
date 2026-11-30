@@ -48,8 +48,9 @@ impl KeyType {
 /// Which OpenPGP standard the key is built to.
 ///
 /// The difference is not cosmetic. RFC 9580 keys get SEIPDv2 with AEAD and
-/// Argon2 for password hashing; RFC 4880 keys get CFB with an MDC and iterated
-/// SHA-256. The newer one is better cryptography.
+/// salted v6 signatures (while Sequoia protects both v4 and v6 secret keys
+/// with its default iterated SHA-256 S2K); RFC 4880 keys get CFB with an MDC
+/// and v4 signatures. The newer one is better cryptography.
 ///
 /// The cost falls on other people: a correspondent whose software does not
 /// implement RFC 9580 cannot encrypt to a v6 key or verify its signatures.
