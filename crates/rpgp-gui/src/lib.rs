@@ -16,7 +16,7 @@ use rpgp_core::cert::format_time;
 use rpgp_core::certify::{self, Certification, CertifyRequest, Standing};
 use rpgp_core::keygen::{self, KeyGenRequest, KeyType};
 use rpgp_core::lifecycle;
-use rpgp_core::ops::{self, Existing, InputKind, VerifyResult};
+use rpgp_core::ops::{self, Existing, InputKind};
 use rpgp_core::revoke::{self, Reason, RevokeRequest};
 use rpgp_core::{CertSummary, Needle, Sha1Policy, Store, wot};
 use slint::{ModelRc, SharedString, VecModel};
@@ -2207,7 +2207,7 @@ fn wire_decrypt_verify(ui: &AppWindow, state: &Shared) {
 /// What a Decrypt / Verify run found: a summary line, a tone for the result
 /// banner (1 good, 2 needs attention, 3 bad) and the signatures, or the line
 /// saying why it failed.
-type DvOutcome = Result<(String, i32, VerifyResult), String>;
+type DvOutcome = Result<(String, i32, Vec<SignatureRow>), String>;
 
 /// Which choice of files a Decrypt / Verify run read.
 struct DvRead {
@@ -2306,8 +2306,7 @@ fn show_decrypt_verify(ui: &AppWindow, state: &Shared, read: DvRead, outcome: Dv
     }
 
     match outcome {
-        Ok((summary, tone, result)) => {
-            let rows = signature_rows(&lock(state).all, &result.signatures);
+        Ok((summary, tone, rows)) => {
             ui.set_dv_signatures(ModelRc::new(VecModel::from(rows)));
             ui.set_dv_result(summary.clone().into());
             ui.set_dv_tone(tone);
@@ -2413,12 +2412,12 @@ fn decrypt_or_verify(
         let result = ops::verify_detached_files(store, &input, &data)
             .map_err(|e| shown_error(sandboxed, format!("Verification failed: {e}")))?;
 
-        let summary = if result.signatures.is_empty() {
-            ("The file contains no signature".to_string(), 2)
-        } else {
-            signature_verdict(&lock(state).all, &result)
-        };
-        return Ok((summary.0, summary.1, result));
+        if result.signatures.is_empty() {
+            return Ok(("The file contains no signature".to_string(), 2, Vec::new()));
+        }
+        let rows = signature_rows(&lock(state).all, &result.signatures);
+        let (summary, tone) = signature_verdict_from_rows(&result, &rows);
+        return Ok((summary, tone, rows));
     }
 
     let (output, existing) = match chosen {
@@ -2445,19 +2444,24 @@ fn decrypt_or_verify(
     } else {
         format!("This message was not encrypted. Written to {output}")
     };
-    let summary = if result.signatures.is_empty() {
-        (format!("{written}. The message was not signed."), 2)
-    } else {
-        // The same verdict the verify path gives, prefixed with where the
-        // plaintext went. Composed rather than restated so the two cannot
-        // drift apart on what counts as verified.
-        let (verdict, tone) = signature_verdict(&lock(state).all, &result);
-        (
-            format!("{written}. {verdict}"),
-            if result.encrypted { tone } else { tone.max(2) },
-        )
-    };
-    Ok((summary.0, summary.1, result))
+    if result.signatures.is_empty() {
+        return Ok((
+            format!("{written}. The message was not signed."),
+            2,
+            Vec::new(),
+        ));
+    }
+    // The same verdict the verify path gives, prefixed with where the
+    // plaintext went. Composed rather than restated so the two cannot
+    // drift apart on what counts as verified, and derived from the same
+    // `signature_rows` snapshot painted in the dialog.
+    let rows = signature_rows(&lock(state).all, &result.signatures);
+    let (verdict, tone) = signature_verdict_from_rows(&result, &rows);
+    Ok((
+        format!("{written}. {verdict}"),
+        if result.encrypted { tone } else { tone.max(2) },
+        rows,
+    ))
 }
 
 fn push_decrypt_verify(ui: &AppWindow, state: &State) {
@@ -5052,10 +5056,17 @@ fn signature_verdict(known: &[CertSummary], result: &ops::VerifyResult) -> (Stri
     if result.signatures.is_empty() {
         return ("The message was not signed".to_string(), 2);
     }
+    let rows = signature_rows(known, &result.signatures);
+    signature_verdict_from_rows(result, &rows)
+}
+
+fn signature_verdict_from_rows(result: &ops::VerifyResult, rows: &[SignatureRow]) -> (String, i32) {
+    if result.signatures.is_empty() {
+        return ("The message was not signed".to_string(), 2);
+    }
     if !result.all_good() {
         return ("Signature is NOT valid".to_string(), 3);
     }
-    let rows = signature_rows(known, &result.signatures);
     // Ahead of the authentication check, and it has to be: a SHA-1 signer can
     // never authenticate anyway, so without this the reader is told only that
     // the identity is unverified — the smaller of the two problems, and the one
@@ -10878,5 +10889,46 @@ mod tests {
 
         let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
         assert_eq!(renderer_of(window.window()), Renderer::Software);
+    }
+
+    #[test]
+    fn decrypt_verify_banner_and_signature_rows_agree_across_concurrent_reload() {
+        i_slint_backend_testing::init_no_event_loop();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("certs.d"), dir.path().join("secrets")).unwrap();
+        let alice = generated("Alice <alice@example.org>").cert;
+        store.insert_secret(&alice).unwrap();
+
+        let release = dir.path().join("a.tar");
+        std::fs::write(&release, b"the release").unwrap();
+        let signature = dir.path().join("a.tar.sig");
+        ops::sign_detached_file(&alice, None, &release, &signature, Existing::Refuse).unwrap();
+        let kind = ops::classify_file(&signature);
+
+        let state = state_for(store);
+        let ui = window_for(&state);
+
+        ui.invoke_open_decrypt_verify();
+        choose_dv_input(&ui, &state, signature, kind);
+        choose_dv_data(&ui, &state, release);
+
+        let (read, outcome) = run_decrypt_verify(&state, "", None);
+
+        // Simulate a background reload updating `state.all` between the worker
+        // finishing and `show_decrypt_verify` running on the event loop.
+        for cert in &mut lock(&state).all {
+            cert.authentication = rpgp_core::Authentication::Unknown;
+        }
+
+        show_decrypt_verify(&ui, &state, read, outcome);
+        let row = slint::Model::row_data(&ui.get_dv_signatures(), 0)
+            .expect("signature row must be populated");
+        assert_eq!(
+            ui.get_dv_tone() == 1,
+            row.authenticated,
+            "banner tone ({}) and signature pill (authenticated={}) must come from the same snapshot",
+            ui.get_dv_tone(),
+            row.authenticated
+        );
     }
 }
