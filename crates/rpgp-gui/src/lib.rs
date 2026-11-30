@@ -1120,6 +1120,14 @@ fn import_chosen_file(ui: &AppWindow, state: &Shared, path: PathBuf) {
         );
         return;
     }
+    if ui.get_dialog_open() {
+        ui.set_status(
+            "Nothing was imported, because another dialog is open. \
+             Close it and import the file again."
+                .into(),
+        );
+        return;
+    }
     // Off the event loop, like key generation. Parsing a keyring and writing
     // one cert-d file per certificate is unbounded work — a GnuPG pubring can
     // hold thousands — and doing it here held the state lock and froze the
@@ -10929,6 +10937,54 @@ mod tests {
             "banner tone ({}) and signature pill (authenticated={}) must come from the same snapshot",
             ui.get_dv_tone(),
             row.authenticated
+        );
+    }
+
+    #[test]
+    fn a_file_chosen_for_import_while_a_dialog_is_open_is_not_imported() {
+        i_slint_backend_testing::init_no_event_loop();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("certs.d"), dir.path().join("secrets")).unwrap();
+        let bob = generated("Bob <bob@example.org>").cert;
+        let fingerprint = bob.fingerprint().to_hex();
+        let bob_path = dir.path().join("bob.asc");
+        let elsewhere = Store::open(
+            dir.path().join("elsewhere"),
+            dir.path().join("elsewhere-secrets"),
+        )
+        .unwrap();
+        elsewhere.insert(&bob).unwrap();
+        elsewhere
+            .export_file(std::slice::from_ref(&fingerprint), &bob_path)
+            .unwrap();
+
+        let state = state_for(store);
+        let ui = window_for(&state);
+        ui.set_delete_open(true);
+        ui.set_dialog_error("keep this error".into());
+
+        import_chosen_file(&ui, &state, bob_path);
+
+        assert!(
+            !ui.get_busy(),
+            "import_chosen_file must not set busy while another dialog is open"
+        );
+        assert_eq!(
+            ui.get_dialog_error(),
+            "keep this error",
+            "an open dialog's error message must not be wiped by a late Import picker"
+        );
+        assert!(
+            ui.get_status().contains("another dialog is open"),
+            "status must explain why nothing was imported: {}",
+            ui.get_status()
+        );
+        assert!(
+            lock(&state)
+                .store
+                .lookup(&bob.fingerprint().to_hex())
+                .is_err(),
+            "certificate must not be imported behind an open dialog"
         );
     }
 }
