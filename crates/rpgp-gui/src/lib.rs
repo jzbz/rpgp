@@ -158,7 +158,7 @@ struct State {
     /// without holding the mutex the UI needs. `Store` is `Send + Sync`, and
     /// all its methods take `&self`.
     store: Arc<Store>,
-    all: Vec<CertSummary>,
+    all: Arc<Vec<CertSummary>>,
     /// Positions in `all`, not copies of it: the list is a view, and cloning
     /// every matching summary to build it allocated six to eight times per
     /// certificate on every reload and every keystroke. Rebuilt by
@@ -798,7 +798,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let state: Shared = Arc::new(Mutex::new(State {
         store: Arc::new(store),
-        all: Vec::new(),
+        all: Arc::new(Vec::new()),
         shown: Vec::new(),
         reload_generation: 0,
         pending_status: None,
@@ -4667,7 +4667,7 @@ struct AskedReload {
 
 /// Everything a reload reads, with nothing in it that touches the window.
 struct Loaded {
-    all: Vec<CertSummary>,
+    all: Arc<Vec<CertSummary>>,
     /// Bookkeeping files that would not read. Named rather than counted, so
     /// the status line can say which badge may be missing.
     degraded: Vec<&'static str>,
@@ -4996,7 +4996,7 @@ fn read_store(store: &Store) -> std::result::Result<Loaded, String> {
     // Ordering belongs to apply_filter, so changing the sort does not
     // require re-reading the store.
     Ok(Loaded {
-        all,
+        all: Arc::new(all),
         degraded,
         certs,
     })
@@ -5183,7 +5183,7 @@ fn land_survey(
         let (can_certify, certifiers_changed) = {
             let mut guard = lock(state);
             let certifiers_before = agent_certifiers(&guard.all);
-            for summary in guard.all.iter_mut() {
+            for summary in Arc::make_mut(&mut guard.all).iter_mut() {
                 if let Some(holds) = agent_keys.get(&summary.fingerprint) {
                     let before = summary.card_serial().map(str::to_owned);
                     summary.agent = holds.clone();
@@ -5345,31 +5345,68 @@ pub fn visible_rows(all: &[CertSummary], filter: &str, scope: Scope, sort: Sort)
         .collect()
 }
 
+/// Lazy Slint model for the main certificate list.
+///
+/// Holds a shared snapshot of `all` summaries and the filtered/sorted index
+/// vector `shown`, materializing each [`CertRow`] via [`to_row`] on demand
+/// when Slint's virtualized `ListView` requests visible rows.
+struct CertListModel {
+    all: Arc<Vec<CertSummary>>,
+    shown: Vec<usize>,
+    notify: slint::ModelNotify,
+}
+
+impl CertListModel {
+    fn new(all: Arc<Vec<CertSummary>>, shown: Vec<usize>) -> Self {
+        Self {
+            all,
+            shown,
+            notify: slint::ModelNotify::default(),
+        }
+    }
+}
+
+impl slint::Model for CertListModel {
+    type Data = CertRow;
+
+    fn row_count(&self) -> usize {
+        self.shown.len()
+    }
+
+    fn row_data(&self, row: usize) -> Option<Self::Data> {
+        let &index = self.shown.get(row)?;
+        self.all.get(index).map(to_row)
+    }
+
+    fn model_tracker(&self) -> &dyn slint::ModelTracker {
+        &self.notify
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 /// Rebuild `shown` and the list model from the current scope and search text.
 ///
 /// The impure half: [`visible`] decides *which* certificates and in what
-/// order, this turns that answer into rows and hands them to the window. The
-/// summary above used to sit on `visible`, left there when the pure half was
-/// split out for the keystroke bench.
+/// order, this hands a lazy [`CertListModel`] over those indices to the window
+/// so only the rows the viewport renders are materialized through [`to_row`].
 fn apply_filter(ui: &AppWindow, state: &Shared) {
     let mut guard = lock(state);
 
     let (filter, scope, sort) = (guard.filter.clone(), guard.scope, guard.sort);
-    guard.shown = visible(&guard.all, &filter, scope, sort);
+    let shown_indices = visible(&guard.all, &filter, scope, sort);
+    let shown = shown_indices.len();
+    guard.shown = shown_indices.clone();
 
-    let rows: Vec<CertRow> = guard
-        .shown
-        .iter()
-        .filter_map(|&i| guard.all.get(i))
-        .map(to_row)
-        .collect();
+    let model = CertListModel::new(Arc::clone(&guard.all), shown_indices);
     let total = guard.all.len();
     let mine = guard.all.iter().filter(|c| c.has_secret).count();
-    let shown = rows.len();
     let can_certify = guard.all.iter().any(can_certify_with);
     drop(guard);
 
-    ui.set_certs(ModelRc::new(VecModel::from(rows)));
+    ui.set_certs(ModelRc::new(model));
     ui.set_can_certify(can_certify);
     ui.set_count_all(total as i32);
     ui.set_count_mine(mine as i32);
@@ -5979,7 +6016,7 @@ mod tests {
         rpgp_core::agent::set_home(rpgp_core::agent::AgentHome::Nowhere);
         Arc::new(Mutex::new(State {
             store: Arc::new(store),
-            all: Vec::new(),
+            all: Arc::new(Vec::new()),
             shown: Vec::new(),
             reload_generation: 0,
             pending_status: None,
@@ -6854,8 +6891,8 @@ mod tests {
         let listed: Vec<String> = read_store(&store)
             .expect("the store reads")
             .all
-            .into_iter()
-            .map(|c| c.fingerprint)
+            .iter()
+            .map(|c| c.fingerprint.clone())
             .collect();
         assert_eq!(listed, [retired_fp], "what was stored should be listed");
     }
@@ -6952,8 +6989,7 @@ mod tests {
 
         let state = state_for(store);
         let ui = window_for(&state);
-        lock(&state)
-            .all
+        Arc::make_mut(&mut lock(&state).all)
             .iter_mut()
             .find(|c| c.fingerprint == fingerprint)
             .expect("the key is listed")
@@ -7028,8 +7064,7 @@ mod tests {
                 let mut guard = lock(&state);
                 let loaded = read_store(&guard.store).expect("a healthy store reads");
                 guard.all = loaded.all;
-                guard
-                    .all
+                Arc::make_mut(&mut guard.all)
                     .iter_mut()
                     .find(|c| c.fingerprint == fingerprint)
                     .expect("the key is listed")
@@ -10933,7 +10968,7 @@ mod tests {
 
         // Simulate a background reload updating `state.all` between the worker
         // finishing and `show_decrypt_verify` running on the event loop.
-        for cert in &mut lock(&state).all {
+        for cert in Arc::make_mut(&mut lock(&state).all).iter_mut() {
             cert.authentication = rpgp_core::Authentication::Unknown;
         }
 
@@ -11127,5 +11162,50 @@ mod tests {
         let first_uid = slint::Model::row_data(&ui.get_detail_user_ids(), 0)
             .expect("Alice's user ID must still be shown");
         assert!(first_uid.text.contains("Alice"));
+    }
+
+    #[test]
+    fn apply_filter_builds_a_lazy_model_matching_visible_rows() {
+        use slint::Model;
+
+        i_slint_backend_testing::init_no_event_loop();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("certs.d"), dir.path().join("secrets")).unwrap();
+        let alice = generated("Alice <alice@example.org>").cert;
+        let bob = generated("Bob <bob@example.org>").cert;
+        let carol = generated("Carol <carol@example.org>").cert;
+        store.insert_secret(&alice).unwrap();
+        store.insert(&bob).unwrap();
+        store.insert(&carol).unwrap();
+
+        let state = state_for(store);
+        let ui = window_for(&state);
+
+        let all = Arc::clone(&lock(&state).all);
+        for (filter, scope, sort) in [
+            ("", Scope::All, Sort::MineFirst),
+            ("bob", Scope::All, Sort::Name),
+            ("", Scope::Mine, Sort::MineFirst),
+            ("", Scope::Others, Sort::Newest),
+        ] {
+            {
+                let mut guard = lock(&state);
+                guard.filter = filter.to_string();
+                guard.scope = scope;
+                guard.sort = sort;
+            }
+            apply_filter(&ui, &state);
+            let model = ui.get_certs();
+            assert!(
+                model.as_any().downcast_ref::<CertListModel>().is_some(),
+                "apply_filter must install the lazy CertListModel"
+            );
+            let expected = visible_rows(&all, filter, scope, sort);
+            assert_eq!(model.row_count(), expected.len());
+            for (i, want) in expected.iter().enumerate() {
+                assert_eq!(model.row_data(i).as_ref(), Some(want));
+            }
+            assert!(model.row_data(expected.len()).is_none());
+        }
     }
 }
