@@ -321,6 +321,7 @@ pub fn add_user_id(
             .ok()
             .filter(|public| public.fingerprint() == cert.fingerprint());
         if live(&merged) && !public.as_ref().is_some_and(live) {
+            crate::revoke::refuse_if_revoked(&merged)?;
             store.insert_public_half(&cert)?;
             return Ok(cert);
         }
@@ -2096,6 +2097,55 @@ mod tests {
         assert_eq!(live(&store.secret_cert(&fingerprint).unwrap()), [true]);
         assert_eq!(live(&store.lookup(&fingerprint).unwrap()), [false]);
         retry();
+    }
+
+    #[test]
+    fn a_retry_refuses_to_push_a_user_id_when_the_key_is_revoked_in_cert_d() {
+        const WORK: &str = "Alice <alice@work.example>";
+        let (dir, store, cert) = scratch();
+        let fingerprint = cert.fingerprint().to_hex();
+
+        // Simulate a previous `add_user_id` whose secret half succeeded while
+        // `insert_public_half` failed, leaving WORK only in the secret file.
+        let secret_only =
+            Store::open(dir.path().join("elsewhere.d"), dir.path().join("secrets")).unwrap();
+        add_user_id(&secret_only, &fingerprint, WORK, None).unwrap();
+
+        // Meanwhile, a revocation of the key reaches cert-d (for instance from
+        // another machine or a keyserver).
+        let elsewhere_dir = tempfile::tempdir().unwrap();
+        let elsewhere = Store::open(
+            elsewhere_dir.path().join("certs.d"),
+            elsewhere_dir.path().join("secrets"),
+        )
+        .unwrap();
+        elsewhere.insert_secret(&cert).unwrap();
+        let mut request = crate::revoke::RevokeRequest::new(&fingerprint);
+        request.reason = Reason::Retired;
+        crate::revoke::revoke_cert(&elsewhere, &request).unwrap();
+        store
+            .insert(&elsewhere.lookup(&fingerprint).unwrap())
+            .unwrap();
+
+        assert_eq!(
+            CertSummary::from_cert(&store.full_cert(&fingerprint).unwrap()).validity,
+            Validity::Revoked,
+            "the key being revoked in cert-d is the premise of this test"
+        );
+
+        let refused = add_user_id(&store, &fingerprint, WORK, None)
+            .map(|_| ())
+            .expect_err("retry fast-path pushed a user ID onto a revoked key");
+        assert!(
+            refused.to_string().contains("revoked"),
+            "the refusal must say why: {refused}"
+        );
+        assert!(
+            cert::user_ids(&store.lookup(&fingerprint).unwrap())
+                .into_iter()
+                .all(|u| u.text != WORK),
+            "cert-d must not receive the user ID from a refused retry"
+        );
     }
 
     /// A new user ID is held to the rules a new key's are, and nothing is
