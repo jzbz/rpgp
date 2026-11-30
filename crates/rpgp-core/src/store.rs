@@ -1450,10 +1450,12 @@ fn is_not_found(e: &anyhow::Error) -> bool {
 /// Stripping rather than erroring keeps the spaced form people paste from the
 /// details pane working.
 fn hex_only(fingerprint: &str) -> String {
-    fingerprint
-        .chars()
-        .filter(char::is_ascii_hexdigit)
-        .collect()
+    let trimmed = fingerprint.trim();
+    let body = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    body.chars().filter(char::is_ascii_hexdigit).collect()
 }
 
 /// The entry a fingerprint that a caller passes goes into the bookkeeping
@@ -6137,5 +6139,49 @@ mod tests {
             "public certificate must remain when secret staging cleanup fails"
         );
         assert!(leftover.exists());
+    }
+
+    #[test]
+    fn a_0x_prefixed_fingerprint_works_for_lists_has_secret_and_delete() {
+        let (_dir, store) = scratch();
+        let alice = crate::keygen::generate(&crate::keygen::KeyGenRequest::new(
+            "Alice <alice@example.org>",
+        ))
+        .unwrap()
+        .cert;
+        let fp = alice.fingerprint().to_hex();
+        store.insert_secret(&alice).unwrap();
+
+        let lower_prefixed = format!("0x{fp}");
+        let upper_prefixed = format!("  0X{fp}  ");
+
+        assert!(
+            store.has_secret(&lower_prefixed),
+            "0x-prefixed fingerprint must match has_secret"
+        );
+        assert!(
+            store.has_secret(&upper_prefixed),
+            "0X-prefixed fingerprint with whitespace must match has_secret"
+        );
+
+        store.set_trust_root(&lower_prefixed, true).unwrap();
+        assert!(
+            store.trust_roots().unwrap().contains(&fp),
+            "set_trust_root with 0x prefix must store the canonical fingerprint"
+        );
+
+        store.delete(&upper_prefixed, true).unwrap();
+        assert!(
+            store.lookup(&fp).is_err(),
+            "delete with 0X prefix must remove the public certificate"
+        );
+        assert!(
+            !store.has_secret(&fp),
+            "delete with 0X prefix must remove the secret key"
+        );
+        assert!(
+            !store.trust_roots().unwrap().contains(&fp),
+            "delete with 0X prefix must clear the trust root entry"
+        );
     }
 }
