@@ -925,24 +925,34 @@ impl Store {
         // A file that will not parse is moved aside rather than overwritten:
         // it cannot be merged, and destroying it is the failure this whole
         // function now exists to prevent.
-        let cert = match Cert::from_file(&path) {
-            Ok(existing) => merge_secret(existing, cert)?,
-            Err(_) if path.exists() => {
-                let mut aside = path.clone();
-                aside.as_mut_os_string().push(".unreadable");
-                for n in 1..1000 {
-                    if !aside.exists() {
-                        break;
+        // Read bytes first so OS I/O errors (EACCES, EMFILE, sharing
+        // violations) fail closed as Error::Io rather than renaming a healthy
+        // secret key file aside to `.unreadable`. Only a file whose bytes fail
+        // to parse as an OpenPGP certificate is moved aside.
+        let cert = match fs::read(&path) {
+            Ok(bytes) => {
+                let bytes = zeroize::Zeroizing::new(bytes);
+                match Cert::from_bytes(&bytes) {
+                    Ok(existing) => merge_secret(existing, cert)?,
+                    Err(_) => {
+                        let mut aside = path.clone();
+                        aside.as_mut_os_string().push(".unreadable");
+                        for n in 1..1000 {
+                            if !aside.exists() {
+                                break;
+                            }
+                            aside = path.clone();
+                            aside.as_mut_os_string().push(format!(".unreadable.{n}"));
+                        }
+                        fs::rename(&path, &aside).map_err(|e| {
+                            Error::io(format!("moving unreadable {} aside", path.display()), e)
+                        })?;
+                        cert.clone()
                     }
-                    aside = path.clone();
-                    aside.as_mut_os_string().push(format!(".unreadable.{n}"));
                 }
-                fs::rename(&path, &aside).map_err(|e| {
-                    Error::io(format!("moving unreadable {} aside", path.display()), e)
-                })?;
-                cert.clone()
             }
-            Err(_) => cert.clone(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => cert.clone(),
+            Err(e) => return Err(Error::io(format!("reading {}", path.display()), e)),
         };
 
         // Staged beside the target and renamed into place, so a crash while
@@ -5982,5 +5992,45 @@ mod tests {
         let full = store.full_cert(&fingerprint).unwrap();
         assert_eq!(validity(&full), crate::Validity::Revoked);
         assert!(!full.is_tsk(), "there was no secret half to find");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_io_error_reading_a_secret_file_does_not_move_it_aside() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = scratch();
+        let alice = crate::keygen::generate(&crate::keygen::KeyGenRequest::new(
+            "Alice <alice@example.org>",
+        ))
+        .unwrap()
+        .cert;
+        let fp = alice.fingerprint().to_hex();
+        store.insert_secret(&alice).unwrap();
+
+        let secret_path = dir.path().join("secrets").join(format!("{fp}.pgp"));
+        let aside_path = dir
+            .path()
+            .join("secrets")
+            .join(format!("{fp}.pgp.unreadable"));
+        fs::set_permissions(&secret_path, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let result = store.insert_secret(&alice);
+        // Restore permissions before assertions so TempDir cleanup always works.
+        let _ = fs::set_permissions(&secret_path, fs::Permissions::from_mode(0o600));
+
+        let err = result.expect_err("unreadable permissions must return an I/O error");
+        assert!(
+            matches!(err, Error::Io { .. }),
+            "expected Error::Io, got {err:?}"
+        );
+        assert!(
+            secret_path.exists(),
+            "a healthy secret file must not be moved aside on an I/O error"
+        );
+        assert!(
+            !aside_path.exists(),
+            "no .unreadable backup should be created on an I/O error"
+        );
     }
 }
