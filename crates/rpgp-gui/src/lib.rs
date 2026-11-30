@@ -3572,11 +3572,12 @@ fn wire_notepad(ui: &AppWindow, state: &Shared) {
             let Some(ui) = ui_weak.upgrade() else {
                 return;
             };
-            let guard = lock(&state);
+            let mut guard = lock(&state);
             let fingerprint = ui.get_detail().fingerprint.to_string();
             let Ok(cert) = guard.store.lookup_ref(&fingerprint) else {
                 return;
             };
+            guard.selection_generation += 1;
 
             let user_ids: Vec<UserIdDetailRow> = rpgp_core::cert::user_ids(&cert)
                 .iter()
@@ -4789,7 +4790,7 @@ fn land_reload(
     // Put back regardless, it took the details pane off a row the user had
     // moved to in the meantime — and off the certificate a dialog they had
     // opened since then was naming, behind that dialog's back.
-    let moved = lock(state).selection_generation != asked.selection;
+    let moved = lock(state).selection_generation != asked.selection || ui.get_details_open();
     let select = asked.select.filter(|_| !moved).or_else(|| {
         ui.get_has_selection()
             .then(|| ui.get_detail().fingerprint.to_string())
@@ -11081,5 +11082,50 @@ mod tests {
                 .is_none(),
             "a stale agent survey must not overwrite summary.agent"
         );
+    }
+
+    #[test]
+    fn a_reload_does_not_switch_details_dialog_to_another_certificate() {
+        i_slint_backend_testing::init_no_event_loop();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("certs.d"), dir.path().join("secrets")).unwrap();
+        let alice = generated("Alice <alice@example.org>").cert;
+        let bob = generated("Bob <bob@example.org>").cert;
+        let alice_fp = alice.fingerprint().to_hex();
+        let bob_fp = bob.fingerprint().to_hex();
+        store.insert_secret(&alice).unwrap();
+        store.insert(&bob).unwrap();
+
+        let state = state_for(store);
+        let ui = window_for(&state);
+        let store = lock(&state).store.clone();
+
+        // Select Alice, then start a reload that wants to select Bob.
+        click_row(&ui, &state, &alice_fp);
+        let asked = ask_for_reload(
+            &ui,
+            &state,
+            AfterReload {
+                select: Some(bob_fp.clone()),
+                ..Default::default()
+            },
+        );
+
+        // Before the reload lands, the user opens DetailsDialog on Alice.
+        ui.invoke_open_details();
+        assert!(ui.get_details_open());
+        assert_eq!(ui.get_detail().fingerprint.as_str(), alice_fp);
+
+        // Now the reload lands; DetailsDialog must stay on Alice so its header
+        // and snapshotted detail_user_ids/detail_subkeys remain consistent.
+        land_reload(&ui, &state, asked, read_store(&store));
+        assert_eq!(
+            ui.get_detail().fingerprint.as_str(),
+            alice_fp,
+            "land_reload must not overwrite root.detail while DetailsDialog is open"
+        );
+        let first_uid = slint::Model::row_data(&ui.get_detail_user_ids(), 0)
+            .expect("Alice's user ID must still be shown");
+        assert!(first_uid.text.contains("Alice"));
     }
 }
