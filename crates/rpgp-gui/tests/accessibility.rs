@@ -4361,3 +4361,41 @@ fn lines_that_say_something_are_drawn_at_four_and_a_half_to_one() {
         faint.join("\n")
     );
 }
+
+#[test]
+fn decrypt_verify_dialog_keeps_its_buttons_with_many_signatures() {
+    i_slint_backend_testing::init_no_event_loop();
+    use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+
+    let probe = VerifyBannerProbe::new().unwrap();
+    probe.set_probe_height(520.);
+    probe.set_result("Signature verified".into());
+    let rows: Vec<SignatureRow> = (1..=15)
+        .map(|i| SignatureRow {
+            good: true,
+            signer: format!("Signer {i} <signer{i}@example.org>").into(),
+            detail: "".into(),
+            authenticated: true,
+            authentication: "verified".into(),
+            sha1: false,
+        })
+        .collect();
+    probe.set_signatures(slint::ModelRc::new(slint::VecModel::from(rows)));
+    probe.show().unwrap();
+
+    let card = ElementHandle::find_by_element_id(&probe, "DialogShell::card")
+        .next()
+        .expect("DecryptVerifyDialog draws a card");
+    let card_bottom = card.absolute_position().y + card.size().height;
+
+    for label in ["Close", "Decrypt"] {
+        let button = ElementHandle::find_by_accessible_label(&probe, label)
+            .find(|e| e.accessible_role() == Some(AccessibleRole::Button))
+            .unwrap_or_else(|| panic!("DecryptVerifyDialog: {label} is not in the item tree"));
+        let button_bottom = button.absolute_position().y + button.size().height;
+        assert!(
+            button_bottom <= card_bottom,
+            "DecryptVerifyDialog: {label} ends at {button_bottom}px, past card bottom {card_bottom}px"
+        );
+    }
+}

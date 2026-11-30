@@ -659,141 +659,158 @@ export component DecryptVerifyDialog inherits DialogShell {
     VerticalLayout {
         spacing: Theme.s4;
 
-        FilePick {
-            label: "Message or signature";
-            path: root.input-shown;
-            enabled: !root.busy;
-            pick => { root.pick-input(); }
-        }
+        // The form and verification results scroll; the footer below does not,
+        // so a message with many signatures or long signer lines never pushes
+        // Cancel / Close and Decrypt / Verify off the card.
+        ScrollView {
+            min-height: 0px;
+            preferred-height: form.preferred-height;
+            vertical-stretch: 1;
+            content-width: self.visible-width;
+            content-height: max(self.visible-height, form.preferred-height);
 
-        if root.needs-data: FilePick {
-            label: "Signed file";
-            hint: "This is a detached signature — choose the file it signs";
-            path: root.data-shown;
-            enabled: !root.busy;
-            pick => { root.pick-data(); }
-        }
+            form := VerticalLayout {
+                width: parent.visible-width;
+                padding-right: Theme.s4;
+                spacing: Theme.s4;
 
-        if !root.needs-data && root.input-path != "": SecretField {
-            placeholder: "Passphrase for the secret key (if any)";
-            enabled: !root.busy;
-            text <=> root.password;
-        }
-
-        if root.output-path != "" && !root.needs-data: Text {
-            text: (root.choose-output ? "Asks where to save " : "Writes ") + root.output-path;
-            color: Theme.text-dim;
-            font-size: Theme.t-sm;
-            overflow: elide;
-        }
-
-        if root.result != "": Rectangle {
-            background: root.result-tone == 1 ? Theme.ok-soft
-                : root.result-tone == 2 ? Theme.warn-soft
-                : Theme.danger-soft;
-            border-radius: Theme.r-md;
-
-            VerticalLayout {
-                padding: Theme.s3;
-                spacing: Theme.s2;
-
-                // The icon sits in a reserved gutter rather than in a row
-                // beside the text, and that is what makes the box the right
-                // height. A wrapping text can only report the height it needs
-                // once its width is settled; as a stretchy child of a
-                // horizontal layout its width is settled *after* the row has
-                // fixed its height, so the row counted one line and every
-                // wrapped line after the first was drawn outside the coloured
-                // box. Given a known width it reports honestly and the box
-                // grows to fit. 24px is the icon's 16px plus s2 — the same
-                // gutter the signature rows below already indent by, which is
-                // why they line up.
-                Rectangle {
-                    Icon {
-                        glyph: root.result-tone == 1 ? Icons.check : Icons.cross;
-                        tint: root.result-tone == 1 ? Theme.ok
-                            : root.result-tone == 2 ? Theme.warn
-                            : Theme.danger;
-                        x: 0;
-                        y: 2px;
-                    }
-                    VerticalLayout {
-                        padding-left: 24px;
-                        Text {
-                            // Same reason as the detail text below: bind the
-                            // width or the reported height is always one line.
-                            width: parent.width - 24px;
-                            // How the run went, failures included, is said
-                            // here and nowhere else a screen reader is told
-                            // of it: the status line is not announced while
-                            // a dialog covers it.
-                            accessible-live-region: polite;
-                            text: root.result;
-                            color: root.result-tone == 1 ? Theme.ok
-                                : root.result-tone == 2 ? Theme.warn
-                                : Theme.danger;
-                            font-size: Theme.t-md;
-                            font-weight: Theme.w-medium;
-                            wrap: word-wrap;
-                        }
-                    }
+                FilePick {
+                    label: "Message or signature";
+                    path: root.input-shown;
+                    enabled: !root.busy;
+                    pick => { root.pick-input(); }
                 }
 
-                // The pills sit in a plain rectangle rather than in a row
-                // shared with the text, and that is what keeps them inline.
-                // A wrapping text only reports an honest height once its width
-                // is bound, and inside a horizontal layout the only way to
-                // express that width is in terms of the pills beside it —
-                // which is a binding loop, because there their width comes from
-                // the very layout pass being computed. Positioned outside a
-                // layout the pills' width is their own preferred width, settled
-                // before anything asks about heights, so the text can be
-                // measured against it.
-                for signature in root.signatures: Rectangle {
-                    pills := HorizontalLayout {
-                        x: 24px;
-                        y: 0;
-                        width: self.preferred-width;
-                        height: self.preferred-height;
-                        spacing: Theme.s2;
-                        Pill {
-                            text: signature.good ? "good" : "bad";
-                            tone: signature.good ? Tone.ok : Tone.danger;
-                        }
-                        // Two different questions, two pills: the first says
-                        // the signature checks out against a key, this one
-                        // says whether that key is known to belong to the name
-                        // beside it. Only the second is reassuring on its own.
-                        if signature.good: Pill {
-                            text: signature.authentication;
-                            tone: signature.authenticated ? Tone.accent : Tone.warn;
-                        }
-                        // A third question again: not whether the signature
-                        // checks out, nor whether the name is vouched for, but
-                        // what SHA-1 had to do with the answer. Beside a good
-                        // pill it says how much the check that passed is worth
-                        // — SHA-1 collisions are practical, so the key was
-                        // involved rather than its holder having signed this.
-                        // Beside a bad one it is the reason for the refusal:
-                        // SHA-1 was load-bearing and the certificate is not one
-                        // the user accepts SHA-1 from, which the line below
-                        // spells out.
-                        if signature.sha1: Pill {
-                            text: "SHA-1";
-                            tone: Tone.warn;
-                        }
-                    }
+                if root.needs-data: FilePick {
+                    label: "Signed file";
+                    hint: "This is a detached signature — choose the file it signs";
+                    path: root.data-shown;
+                    enabled: !root.busy;
+                    pick => { root.pick-data(); }
+                }
+
+                if !root.needs-data && root.input-path != "": SecretField {
+                    placeholder: "Passphrase for the secret key (if any)";
+                    enabled: !root.busy;
+                    text <=> root.password;
+                }
+
+                if root.output-path != "" && !root.needs-data: Text {
+                    text: (root.choose-output ? "Asks where to save " : "Writes ") + root.output-path;
+                    color: Theme.text-dim;
+                    font-size: Theme.t-sm;
+                    overflow: elide;
+                }
+
+                if root.result != "": Rectangle {
+                    background: root.result-tone == 1 ? Theme.ok-soft
+                        : root.result-tone == 2 ? Theme.warn-soft
+                        : Theme.danger-soft;
+                    border-radius: Theme.r-md;
 
                     VerticalLayout {
-                        padding-left: 24px + pills.width + Theme.s2;
-                        Text {
-                            width: parent.width - 24px - pills.width - Theme.s2;
-                            text: signature.good
-                                ? signature.signer
-                                : (signature.detail == "" ? signature.signer : signature.detail);
-                            color: Theme.text;
-                            font-size: Theme.t-sm;
-                            wrap: word-wrap;
+                        padding: Theme.s3;
+                        spacing: Theme.s2;
+
+                        // The icon sits in a reserved gutter rather than in a row
+                        // beside the text, and that is what makes the box the right
+                        // height. A wrapping text can only report the height it needs
+                        // once its width is settled; as a stretchy child of a
+                        // horizontal layout its width is settled *after* the row has
+                        // fixed its height, so the row counted one line and every
+                        // wrapped line after the first was drawn outside the coloured
+                        // box. Given a known width it reports honestly and the box
+                        // grows to fit. 24px is the icon's 16px plus s2 — the same
+                        // gutter the signature rows below already indent by, which is
+                        // why they line up.
+                        Rectangle {
+                            Icon {
+                                glyph: root.result-tone == 1 ? Icons.check : Icons.cross;
+                                tint: root.result-tone == 1 ? Theme.ok
+                                    : root.result-tone == 2 ? Theme.warn
+                                    : Theme.danger;
+                                x: 0;
+                                y: 2px;
+                            }
+                            VerticalLayout {
+                                padding-left: 24px;
+                                Text {
+                                    // Same reason as the detail text below: bind the
+                                    // width or the reported height is always one line.
+                                    width: parent.width - 24px;
+                                    // How the run went, failures included, is said
+                                    // here and nowhere else a screen reader is told
+                                    // of it: the status line is not announced while
+                                    // a dialog covers it.
+                                    accessible-live-region: polite;
+                                    text: root.result;
+                                    color: root.result-tone == 1 ? Theme.ok
+                                        : root.result-tone == 2 ? Theme.warn
+                                        : Theme.danger;
+                                    font-size: Theme.t-md;
+                                    font-weight: Theme.w-medium;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        // The pills sit in a plain rectangle rather than in a row
+                        // shared with the text, and that is what keeps them inline.
+                        // A wrapping text only reports an honest height once its width
+                        // is bound, and inside a horizontal layout the only way to
+                        // express that width is in terms of the pills beside it —
+                        // which is a binding loop, because there their width comes from
+                        // the very layout pass being computed. Positioned outside a
+                        // layout the pills' width is their own preferred width, settled
+                        // before anything asks about heights, so the text can be
+                        // measured against it.
+                        for signature in root.signatures: Rectangle {
+                            pills := HorizontalLayout {
+                                x: 24px;
+                                y: 0;
+                                width: self.preferred-width;
+                                height: self.preferred-height;
+                                spacing: Theme.s2;
+                                Pill {
+                                    text: signature.good ? "good" : "bad";
+                                    tone: signature.good ? Tone.ok : Tone.danger;
+                                }
+                                // Two different questions, two pills: the first says
+                                // the signature checks out against a key, this one
+                                // says whether that key is known to belong to the name
+                                // beside it. Only the second is reassuring on its own.
+                                if signature.good: Pill {
+                                    text: signature.authentication;
+                                    tone: signature.authenticated ? Tone.accent : Tone.warn;
+                                }
+                                // A third question again: not whether the signature
+                                // checks out, nor whether the name is vouched for, but
+                                // what SHA-1 had to do with the answer. Beside a good
+                                // pill it says how much the check that passed is worth
+                                // — SHA-1 collisions are practical, so the key was
+                                // involved rather than its holder having signed this.
+                                // Beside a bad one it is the reason for the refusal:
+                                // SHA-1 was load-bearing and the certificate is not one
+                                // the user accepts SHA-1 from, which the line below
+                                // spells out.
+                                if signature.sha1: Pill {
+                                    text: "SHA-1";
+                                    tone: Tone.warn;
+                                }
+                            }
+
+                            VerticalLayout {
+                                padding-left: 24px + pills.width + Theme.s2;
+                                Text {
+                                    width: parent.width - 24px - pills.width - Theme.s2;
+                                    text: signature.good
+                                        ? signature.signer
+                                        : (signature.detail == "" ? signature.signer : signature.detail);
+                                    color: Theme.text;
+                                    font-size: Theme.t-sm;
+                                    wrap: word-wrap;
+                                }
+                            }
                         }
                     }
                 }
