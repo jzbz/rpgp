@@ -3689,6 +3689,9 @@ fn wire_notepad(ui: &AppWindow, state: &Shared) {
             let Some(ui) = ui_weak.upgrade() else {
                 return;
             };
+            if refuse_while_busy(&ui) {
+                return;
+            }
             let mut guard = lock(&state);
             guard.se_filter = text.to_string();
             push_sign_encrypt(&ui, &guard);
@@ -11419,6 +11422,23 @@ mod tests {
         assert!(
             !portal_status.contains("/run/flatpak/doc/deadbeef"),
             "Flatpak portal path must not leak in status: {portal_status:?}"
+        );
+    }
+
+    #[test]
+    fn filter_recipients_is_refused_while_busy() {
+        i_slint_backend_testing::init_no_event_loop();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("certs.d"), dir.path().join("secrets")).unwrap();
+        let state = state_for(store);
+        let ui = window_for(&state);
+
+        ui.set_busy(true);
+        ui.invoke_filter_recipients("alice".into());
+
+        assert!(
+            lock(&state).se_filter.is_empty(),
+            "filter_recipients must not mutate se_filter while busy"
         );
     }
 }

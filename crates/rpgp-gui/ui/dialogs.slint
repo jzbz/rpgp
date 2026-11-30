@@ -1509,6 +1509,7 @@ export component NotepadDialog inherits DialogShell {
                         Field {
                             placeholder: "Filter by name, e-mail or fingerprint";
                             glyph: Icons.search;
+                            enabled: !root.busy;
                             edited(text) => { root.filter-recipients(text); }
                         }
 

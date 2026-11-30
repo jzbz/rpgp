@@ -4399,3 +4399,24 @@ fn decrypt_verify_dialog_keeps_its_buttons_with_many_signatures() {
         );
     }
 }
+
+#[test]
+fn notepad_recipient_filter_is_disabled_while_busy() {
+    i_slint_backend_testing::init_no_event_loop();
+    use i_slint_backend_testing::ElementHandle;
+
+    let probe = NotepadProbe::new().unwrap();
+    probe.set_busy(true);
+    probe.show().unwrap();
+
+    let filter =
+        ElementHandle::find_by_accessible_label(&probe, "Filter by name, e-mail or fingerprint")
+            .next()
+            .expect("NotepadDialog recipient filter Field is not in the accessibility tree");
+
+    assert_eq!(
+        filter.accessible_enabled(),
+        Some(false),
+        "NotepadDialog recipient filter must be disabled while busy"
+    );
+}
