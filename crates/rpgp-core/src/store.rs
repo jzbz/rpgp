@@ -1192,6 +1192,10 @@ impl Store {
             let Ok(cert) = record.cert() else {
                 continue;
             };
+            // Keyboxes import only public certificates; strip secret packets
+            // before storing and returning so callers do not report a secret
+            // key that was never saved.
+            let cert = cert.strip_secret_key_material();
             // One that cannot be stored stops the import; see import_file.
             self.insert(&cert)
                 .map_err(|e| stopped_after(&imported, e))?;
@@ -6031,6 +6035,52 @@ mod tests {
         assert!(
             !aside_path.exists(),
             "no .unreadable backup should be created on an I/O error"
+        );
+    }
+
+    #[test]
+    fn importing_a_keybox_carrying_a_secret_key_returns_public_certificates_only() {
+        use sha1::{Digest, Sha1};
+
+        let alice = crate::keygen::generate(&crate::keygen::KeyGenRequest::new(
+            "Alice <alice@example.org>",
+        ))
+        .unwrap()
+        .cert;
+        let fp = alice.fingerprint().to_hex();
+        let mut tsk = Vec::new();
+        alice.as_tsk().serialize(&mut tsk).unwrap();
+
+        // Build a minimal valid keybox: the fixture's header record plus one
+        // OpenPGP record whose payload is Alice's serialized TSK.
+        let records = keybox_records(KEYBOX);
+        let template = &KEYBOX[records[1].clone()];
+        let data_offset = u32::from_be_bytes(template[8..12].try_into().unwrap()) as usize;
+        let mut record = Vec::with_capacity(data_offset + tsk.len() + 20);
+        record.extend_from_slice(&template[..data_offset]);
+        record.extend_from_slice(&tsk);
+        let total_len = (record.len() + 20) as u32;
+        record[0..4].copy_from_slice(&total_len.to_be_bytes());
+        record[12..16].copy_from_slice(&(tsk.len() as u32).to_be_bytes());
+        let sum = Sha1::digest(&record);
+        record.extend_from_slice(&sum);
+
+        let mut kbx = KEYBOX[records[0].clone()].to_vec();
+        kbx.extend_from_slice(&record);
+
+        let (dir, store) = scratch();
+        let path = dir.path().join("secret-inside.kbx");
+        fs::write(&path, &kbx).unwrap();
+        let imported = store.import_file(&path).unwrap();
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].fingerprint().to_hex(), fp);
+        assert!(
+            !imported[0].is_tsk(),
+            "import_keybox stores only public certificates and must not return an unstripped TSK"
+        );
+        assert!(
+            !store.has_secret(&fp),
+            "import_keybox must not store secret key material"
         );
     }
 }
