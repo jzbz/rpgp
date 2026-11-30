@@ -461,7 +461,7 @@ pub fn read_revocation_file(store: &Store, path: &Path) -> Result<RevocationFile
                 .iter_mut()
                 .find(|(target, _)| target.fingerprint() == cert.fingerprint())
             {
-                Some((_, theirs)) if theirs.contains(&signature) => {}
+                Some((_, theirs)) if theirs.iter().any(|s| s.normalized_eq(&signature)) => {}
                 Some((_, theirs)) => theirs.push(signature),
                 None => targets.push((cert, vec![signature])),
             },
@@ -619,7 +619,7 @@ fn revokes(cert: &Cert, signature: &Signature) -> bool {
 /// Whether `cert`, which carries `signature`, counts it as revoking it.
 fn counted(cert: &Cert, signature: &Signature) -> bool {
     match cert.revocation_status(&policy(), None) {
-        RevocationStatus::Revoked(verified) => verified.contains(&signature),
+        RevocationStatus::Revoked(verified) => verified.iter().any(|s| s.normalized_eq(signature)),
         _ => false,
     }
 }
@@ -640,7 +640,7 @@ fn described(cert: &Cert, signatures: &[Signature]) -> Option<(Reason, String)> 
     reported(
         verified
             .into_iter()
-            .filter(|signature| signatures.contains(signature)),
+            .filter(|signature| signatures.iter().any(|s| s.normalized_eq(signature))),
     )
 }
 
@@ -2922,6 +2922,118 @@ mod tests {
         assert!(
             message.contains(&fingerprint),
             "the refusal must identify the certificate it means: {message}"
+        );
+    }
+
+    #[test]
+    fn duplicate_revocation_signatures_with_different_unhashed_subpackets_apply_cleanly() {
+        use sequoia_openpgp::packet::signature::subpacket::{Subpacket, SubpacketValue};
+
+        let (dir, store) = scratch();
+        let alice = generate(&KeyGenRequest::new("Alice <alice@example.org>"))
+            .unwrap()
+            .cert;
+        let fp = alice.fingerprint().to_hex();
+        store.insert_secret(&alice).unwrap();
+
+        let mut signer = alice
+            .primary_key()
+            .key()
+            .clone()
+            .parts_into_secret()
+            .unwrap()
+            .into_keypair()
+            .unwrap();
+        let mut rev_sig = CertRevocationBuilder::new()
+            .set_reason_for_revocation(ReasonForRevocation::KeyRetired, b"rotating key")
+            .unwrap()
+            .build(&mut signer, &alice, None)
+            .unwrap();
+        let mut sig_copy = rev_sig.clone();
+        // Put two unhashed Issuer subpackets in reverse order on one copy:
+        // Cert::insert_packets sorts the unhashed area (sig_fixup), so the
+        // merged signature in the certificate differs from the raw packet
+        // under Signature::eq even though they are cryptographically identical.
+        rev_sig
+            .unhashed_area_mut()
+            .add(
+                Subpacket::new(
+                    SubpacketValue::Issuer(sequoia_openpgp::KeyID::from_bytes(&[
+                        0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22,
+                    ])),
+                    false,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        rev_sig
+            .unhashed_area_mut()
+            .add(
+                Subpacket::new(
+                    SubpacketValue::Issuer(sequoia_openpgp::KeyID::from_bytes(&[
+                        0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+                    ])),
+                    false,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        sig_copy
+            .unhashed_area_mut()
+            .add(
+                Subpacket::new(
+                    SubpacketValue::Issuer(sequoia_openpgp::KeyID::from_bytes(&[
+                        0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33,
+                    ])),
+                    false,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+
+        let path = dir.path().join("dup.rev");
+        let mut bytes = Vec::new();
+        Packet::from(rev_sig.clone()).serialize(&mut bytes).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+
+        // Single valid revocation with unsorted unhashed subpackets must be
+        // accepted and report Reason::Retired (not refused by counted()).
+        let single = read_revocation_file(&store, &path).unwrap();
+        assert_eq!(single.revocations.len(), 1);
+        assert!(single.refused.is_empty(), "refused: {:?}", single.refused);
+        assert_eq!(single.revocations[0].reason, Reason::Retired);
+        assert_eq!(single.revocations[0].message, "rotating key");
+
+        // Two copies differing only in their unhashed subpackets must
+        // deduplicate to one signature and still apply cleanly.
+        let dup_path = dir.path().join("dup2.rev");
+        let mut dup_bytes = Vec::new();
+        Packet::from(rev_sig).serialize(&mut dup_bytes).unwrap();
+        Packet::from(sig_copy).serialize(&mut dup_bytes).unwrap();
+        std::fs::write(&dup_path, &dup_bytes).unwrap();
+
+        let file = read_revocation_file(&store, &dup_path).unwrap();
+        assert_eq!(file.revocations.len(), 1);
+        assert_eq!(
+            file.revocations[0].signatures.len(),
+            1,
+            "duplicate revocation signatures differing only in unhashed subpackets must deduplicate"
+        );
+        assert_eq!(
+            file.revocations[0].reason,
+            Reason::Retired,
+            "duplicate copies differing only in unhashed subpackets must preserve Reason::Retired"
+        );
+        assert_eq!(file.revocations[0].message, "rotating key");
+
+        let outcomes = apply_revocations(&store, &file.revocations);
+        assert_eq!(outcomes.len(), 1);
+        outcomes[0]
+            .as_ref()
+            .expect("applying duplicate revocation signatures must succeed");
+        assert_eq!(
+            revocation_reason(&store.lookup(&fp).unwrap()),
+            Some((Reason::Retired, "rotating key".into()))
         );
     }
 }
