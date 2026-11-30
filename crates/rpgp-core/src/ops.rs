@@ -34,8 +34,8 @@ use zeroize::Zeroizing;
 #[derive(Debug, Clone)]
 pub struct SignatureReport {
     pub good: bool,
-    /// Signer's primary user ID when the certificate is known, otherwise the
-    /// key handle from the signature packet.
+    /// Signer's primary user ID when a certificate verified the signature,
+    /// otherwise `"unknown"` (with the verification error in [`Self::detail`]).
     pub signer: String,
     pub fingerprint: Option<String>,
     /// Human-readable reason, filled in for bad and unverifiable signatures.
