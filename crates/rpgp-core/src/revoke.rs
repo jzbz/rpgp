@@ -903,7 +903,9 @@ pub fn revocation_reason(cert: &Cert) -> Option<(Reason, String)> {
 /// 9580 §5.2.3.31), which is also why the reason-less case reports
 /// Unspecified rather than blanking the banner: returning None here left the
 /// certificate looking unrevoked.
-fn reported<'a>(newest_first: impl IntoIterator<Item = &'a Signature>) -> Option<(Reason, String)> {
+pub(crate) fn reported<'a>(
+    newest_first: impl IntoIterator<Item = &'a Signature>,
+) -> Option<(Reason, String)> {
     let signatures: Vec<&Signature> = newest_first.into_iter().collect();
     let signature = signatures
         .iter()

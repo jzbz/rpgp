@@ -249,10 +249,8 @@ impl CertSummary {
         // fall back to the unpoliced parts instead of returning an error.
         let valid = cert.with_policy(judged, now).ok();
 
-        let revoked = matches!(
-            cert.revocation_status(judged, now),
-            RevocationStatus::Revoked(_)
-        );
+        let revocation = cert.revocation_status(judged, now);
+        let revoked = matches!(revocation, RevocationStatus::Revoked(_));
 
         // Only asked when the certificate has already failed, which keeps it
         // off the hot path: a store full of ordinary certificates pays nothing
@@ -349,10 +347,12 @@ impl CertSummary {
         }
 
         // Read once for both fields that report it, the label and whether it
-        // is hard, so that the two cannot describe different revocations.
-        let reason = revoked
-            .then(|| crate::revoke::revocation_reason(cert))
-            .flatten();
+        // is hard, using the signatures already judged under `judged` at `now`
+        // so that the two cannot disagree on policy or clock.
+        let reason = match revocation {
+            RevocationStatus::Revoked(signatures) => crate::revoke::reported(signatures),
+            _ => None,
+        };
 
         let expired = expires.is_some_and(|t| t <= now);
         let validity = if revoked {
