@@ -224,7 +224,7 @@ impl Store {
         // so that is no reason to refuse to open. The directories themselves
         // still have to be restricted, or the open fails.
         restrict(secrets_dir, 0o700)?;
-        for path in existing_files(secrets_dir) {
+        for path in read_existing_files(secrets_dir)? {
             restrict_if_present(&path, 0o600)?;
         }
         // The revocations directory too, when there is one. Anyone holding a
@@ -233,7 +233,7 @@ impl Store {
         // now it was only the secrets that were.
         if revocations_dir.is_dir() {
             restrict(&revocations_dir, 0o700)?;
-            for path in existing_files(&revocations_dir) {
+            for path in read_existing_files(&revocations_dir)? {
                 restrict_if_present(&path, 0o600)?;
             }
         }
@@ -339,7 +339,7 @@ impl Store {
             // the leftover again.
             if let Some(target) = path.file_name().and_then(|name| name.to_str()) {
                 for leftover in
-                    staging_files(&self.secrets_dir, |name| is_staging_for(name, target))
+                    read_staging_files(&self.secrets_dir, |name| is_staging_for(name, target))?
                 {
                     remove_if_present(&leftover)?;
                 }
@@ -1546,27 +1546,46 @@ fn remove_if_present(path: &Path) -> Result<()> {
     }
 }
 
-/// Files directly inside `dir`, ignoring anything unreadable.
-fn existing_files(dir: &Path) -> Vec<PathBuf> {
-    fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.is_file())
-        .collect()
+/// Files directly inside `dir`, failing closed on `read_dir` / entry I/O
+/// errors (treating only a missing directory as empty).
+fn read_existing_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(Error::io(format!("reading {}", dir.display()), e)),
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| Error::io(format!("reading {}", dir.display()), e))?;
+        let path = entry.path();
+        if path.is_file() {
+            files.push(path);
+        }
+    }
+    Ok(files)
 }
 
-/// Files directly inside `dir` whose names `is_staging` accepts.
-fn staging_files(dir: &Path, is_staging: impl Fn(&str) -> bool) -> Vec<PathBuf> {
-    existing_files(dir)
+/// Files directly inside `dir`, ignoring anything unreadable.
+fn existing_files(dir: &Path) -> Vec<PathBuf> {
+    read_existing_files(dir).unwrap_or_default()
+}
+
+/// Files directly inside `dir` whose names `is_staging` accepts, failing
+/// closed on directory read errors.
+fn read_staging_files(dir: &Path, is_staging: impl Fn(&str) -> bool) -> Result<Vec<PathBuf>> {
+    Ok(read_existing_files(dir)?
         .into_iter()
         .filter(|path| {
             path.file_name()
                 .and_then(|name| name.to_str())
                 .is_some_and(&is_staging)
         })
-        .collect()
+        .collect())
+}
+
+/// Files directly inside `dir` whose names `is_staging` accepts.
+fn staging_files(dir: &Path, is_staging: impl Fn(&str) -> bool) -> Vec<PathBuf> {
+    read_staging_files(dir, is_staging).unwrap_or_default()
 }
 
 /// Whether `name` is a staging file for the file named `target`: the target's
@@ -6082,5 +6101,41 @@ mod tests {
             !store.has_secret(&fp),
             "import_keybox must not store secret key material"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deleting_a_secret_key_fails_closed_when_secrets_dir_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = scratch();
+        let alice = crate::keygen::generate(&crate::keygen::KeyGenRequest::new(
+            "Alice <alice@example.org>",
+        ))
+        .unwrap()
+        .cert;
+        let fp = alice.fingerprint().to_hex();
+        store.insert_secret(&alice).unwrap();
+
+        let secrets_dir = dir.path().join("secrets");
+        let leftover = secrets_dir.join(format!("{fp}.pgp.1-0.tmp"));
+        fs::write(&leftover, b"secret staging copy").unwrap();
+
+        // 0o300: searchable + writable (so remove_file on the main secret file
+        // works), but unreadable (so read_dir returns EACCES).
+        fs::set_permissions(&secrets_dir, fs::Permissions::from_mode(0o300)).unwrap();
+        let result = store.delete(&fp, true);
+        let _ = fs::set_permissions(&secrets_dir, fs::Permissions::from_mode(0o700));
+
+        let err = result.expect_err("delete must fail closed when secrets_dir cannot be listed");
+        assert!(
+            matches!(err, Error::Io { .. }),
+            "expected Error::Io, got {err:?}"
+        );
+        assert!(
+            store.lookup(&fp).is_ok(),
+            "public certificate must remain when secret staging cleanup fails"
+        );
+        assert!(leftover.exists());
     }
 }
