@@ -502,10 +502,17 @@ impl Store {
     /// an imported key is made a root. The checkbox used to answer that from
     /// the secret half alone, which drew every imported key as a root it was
     /// not and left no way to make it one.
+    /// `implicit_roots` reads `secret_fingerprints` before `imported_secrets`,
+    /// the reverse of [`Store::insert_imported_secret`]'s write order (which
+    /// marks `imported-secrets` before writing the secret key file, and
+    /// [`Store::delete`] never removes an imported mark). Reading in the
+    /// opposite order keeps lock-free readers fail-closed under concurrent
+    /// imports: any secret key file seen here was written after its imported
+    /// mark was already in place.
     pub fn implicit_roots(&self) -> Result<BTreeSet<String>> {
+        let secrets = self.secret_fingerprints()?;
         let imported = self.imported_secrets()?;
-        Ok(self
-            .secret_fingerprints()?
+        Ok(secrets
             .into_iter()
             .filter(|fp| !imported.contains(fp))
             .collect())
