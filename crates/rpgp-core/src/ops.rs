@@ -589,6 +589,21 @@ fn signing_keypair(
 /// Sequoia drives verification through this trait pair rather than returning a
 /// result: `get_certs` supplies the certificates it needs mid-stream, and
 /// `check` is handed the message structure once the body has been read.
+/// Secret encryption subkeys on `valid` tried by [`Helper::decrypt`].
+///
+/// Chaining `.for_transport_encryption().for_storage_encryption()` on a single
+/// iterator unions the two flags in Sequoia, yielding each matching subkey
+/// once even when both flags sit on the same subkey.
+fn local_decryption_keys<'a>(
+    valid: &ValidCert<'a>,
+) -> impl Iterator<Item = ValidErasedKeyAmalgamation<'a, key::SecretParts>> {
+    valid
+        .keys()
+        .secret()
+        .for_transport_encryption()
+        .for_storage_encryption()
+}
+
 struct Helper<'a> {
     store: &'a Store,
     /// The user's SHA-1 opt-in, to settle each good signature against the
@@ -990,11 +1005,7 @@ impl DecryptionHelper for Helper<'_> {
             // stay readable after a subkey expires or is retired —
             // revoking a key withdraws it for future use, it does not
             // burn the archive.
-            let usable = valid
-                .keys()
-                .secret()
-                .for_transport_encryption()
-                .chain(valid.keys().secret().for_storage_encryption());
+            let usable = local_decryption_keys(&valid);
 
             for ka in usable {
                 // The per-packet recipient test, hoisted: skip a key that no
@@ -5006,5 +5017,51 @@ mod tests {
                 .is_symlink(),
             "dangling .part symlink must remain untouched"
         );
+    }
+
+    #[test]
+    fn local_decryption_keys_deduplicates_dual_flag_subkeys() {
+        use sequoia_openpgp::cert::CertBuilder;
+        use sequoia_openpgp::types::KeyFlags;
+
+        // A certificate with a single subkey carrying both transport and
+        // storage encryption flags (the GnuPG / sq default).
+        let (dual, _) = CertBuilder::new()
+            .add_userid("Dual <dual@example.org>")
+            .add_subkey(
+                KeyFlags::empty()
+                    .set_transport_encryption()
+                    .set_storage_encryption(),
+                None,
+                None,
+            )
+            .generate()
+            .unwrap();
+        let policy = policy();
+        let valid_dual = dual.with_policy(&policy, None).unwrap();
+        let fps: Vec<_> = local_decryption_keys(&valid_dual)
+            .map(|ka| ka.key().fingerprint())
+            .collect();
+        assert_eq!(
+            fps.len(),
+            1,
+            "a dual-flag encryption subkey must be yielded once, got {fps:?}"
+        );
+
+        // Separate transport and storage subkeys (rPGP's own layout) must both
+        // still be returned once each.
+        let separate = generate(&KeyGenRequest::new("Separate <sep@example.org>"))
+            .unwrap()
+            .cert;
+        let valid_sep = separate.with_policy(&policy, None).unwrap();
+        let sep_fps: Vec<_> = local_decryption_keys(&valid_sep)
+            .map(|ka| ka.key().fingerprint())
+            .collect();
+        assert_eq!(
+            sep_fps.len(),
+            2,
+            "separate transport and storage subkeys must both be yielded once: {sep_fps:?}"
+        );
+        assert_ne!(sep_fps[0], sep_fps[1]);
     }
 }
