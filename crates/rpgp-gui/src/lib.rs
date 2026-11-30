@@ -1988,8 +1988,9 @@ fn run_sign_encrypt(
     // refresh reaches cert-d alone, so folding that in is what puts it in front
     // of the refusal in `ops`.
     let signer = if sign {
-        let fingerprint = &signers
-            .get(signer_index.max(0) as usize)
+        let fingerprint = &usize::try_from(signer_index)
+            .ok()
+            .and_then(|i| signers.get(i))
             .ok_or_else(|| "Choose a key to sign with".to_string())?
             .fingerprint;
         Some(
@@ -2826,9 +2827,9 @@ fn run_certify(
             .certify_target
             .clone()
             .ok_or_else(|| "No certificate selected".to_string())?;
-        let certifier = guard
-            .certify_certifiers
-            .get(certifier_index.max(0) as usize)
+        let certifier = usize::try_from(certifier_index)
+            .ok()
+            .and_then(|i| guard.certify_certifiers.get(i))
             .map(|key| key.fingerprint.clone())
             .ok_or_else(|| "Choose a key to certify with".to_string())?;
         let user_ids: Vec<String> = guard
@@ -4003,8 +4004,9 @@ fn run_notepad(
     // Return types inferred: naming them would mean importing a Sequoia
     // type into the GUI, which this crate deliberately avoids.
     let signer = || {
-        let fingerprint = &signers
-            .get(signer_index.max(0) as usize)
+        let fingerprint = &usize::try_from(signer_index)
+            .ok()
+            .and_then(|i| signers.get(i))
             .ok_or_else(|| "Choose a key to sign with".to_string())?
             .fingerprint;
         // Everything the store knows, as in `run_sign_encrypt` and for the same
@@ -11319,5 +11321,45 @@ mod tests {
                 assert_eq!(got, want, "mismatch for {sort:?}");
             }
         }
+    }
+
+    #[test]
+    fn negative_signer_and_certifier_indices_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("certs.d"), dir.path().join("secrets")).unwrap();
+        let alice = generated("Alice <alice@example.org>").cert;
+        let bob = generated("Bob <bob@example.org>").cert;
+        store.insert_secret(&alice).unwrap();
+        store.insert(&bob).unwrap();
+
+        let input = dir.path().join("msg.txt");
+        std::fs::write(&input, b"hello").unwrap();
+
+        let state = state_for(store);
+        {
+            let mut guard = lock(&state);
+            let own = OwnKey {
+                fingerprint: alice.fingerprint().to_hex(),
+                label: "Alice <alice@example.org>".to_string(),
+                key_id: alice.keyid().to_hex(),
+            };
+            guard.se_signers = vec![own.clone()];
+            guard.se_input = Some(input);
+            guard.certify_target = Some(bob.fingerprint().to_hex());
+            guard.certify_certifiers = vec![own];
+            guard.certify_user_ids = vec![("Bob <bob@example.org>".to_string(), true)];
+        }
+
+        let err = run_sign_encrypt(&state, false, true, -1, "", "", None)
+            .expect_err("negative signer_index must be refused in run_sign_encrypt");
+        assert_eq!(err, "Choose a key to sign with");
+
+        let err = run_certify(&state, -1, true, false, 0, "")
+            .expect_err("negative certifier_index must be refused in run_certify");
+        assert_eq!(err, "Choose a key to certify with");
+
+        let err = run_notepad(&state, 0, "hello", -1, "", "")
+            .expect_err("negative signer_index must be refused in run_notepad");
+        assert_eq!(err, "Choose a key to sign with");
     }
 }
