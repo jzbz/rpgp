@@ -18,6 +18,7 @@
 //! revoked by its exact text, and a rewritten one would no longer match the
 //! certificate it came from.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 /// `untrusted`, with every character that is drawn as nothing, or that moves
@@ -54,10 +55,17 @@ use std::fmt::Write as _;
 /// Applying it twice changes nothing more, since what it writes is ASCII: a
 /// message built from text that has been through it can go through again.
 pub(crate) fn text(untrusted: &str) -> String {
-    // Most text has nothing to write out, and this runs for every row on every
-    // keystroke in the search field, so that case is one pass and one copy.
-    if !untrusted.chars().any(hidden) {
-        return untrusted.to_owned();
+    text_cow(untrusted).into_owned()
+}
+
+/// Borrowing variant of [`text`]: returns `Cow::Borrowed` without allocating
+/// whenever `untrusted` contains no hidden characters.
+pub(crate) fn text_cow(untrusted: &str) -> Cow<'_, str> {
+    // Most text is printable ASCII with nothing to write out, and this runs
+    // for every row on every keystroke; check that without UTF-8 decoding or
+    // allocating.
+    if untrusted.bytes().all(|b| (0x20..0x7f).contains(&b)) || !untrusted.chars().any(hidden) {
+        return Cow::Borrowed(untrusted);
     }
     let mut shown = String::with_capacity(untrusted.len() + 16);
     let mut previous = None;
@@ -73,7 +81,7 @@ pub(crate) fn text(untrusted: &str) -> String {
         }
         previous = Some(c);
     }
-    shown
+    Cow::Owned(shown)
 }
 
 /// Drawn as nothing, or moves or breaks the text around it: what [`text`]

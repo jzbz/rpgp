@@ -3112,10 +3112,10 @@ fn lookup_row(store: &Store, found: &rpgp_core::keyserver::Found) -> LookupRow {
     let summary = rpgp_core::CertSummary::from_cert(&found.cert);
     let (name, email) = split_user_id(&summary.primary_user_id);
     LookupRow {
-        primary_user_id: display::text(&summary.primary_user_id).into(),
+        primary_user_id: display::text_cow(&summary.primary_user_id).as_ref().into(),
         fingerprint_pretty: summary.fingerprint_pretty().into(),
         source: found.source.as_str().into(),
-        initials: initials(&name, &email, &summary.key_id).into(),
+        initials: initials(name, email, &summary.key_id).into(),
         tint_index: tint_index(&summary.fingerprint),
         already_known: store.lookup_ref(&summary.fingerprint).is_ok(),
     }
@@ -4112,14 +4112,14 @@ fn build_signing_targets(state: &mut State, preselect: Option<&str>) {
             let (name, email) = split_user_id(&c.primary_user_id);
             Recipient {
                 selected: preselect == Some(c.fingerprint.as_str()),
-                initials: initials(&name, &email, &c.key_id),
+                initials: initials(name, email, &c.key_id),
                 tint: tint_index(&c.fingerprint),
                 label: if name.is_empty() {
                     c.primary_user_id.clone()
                 } else {
-                    name
+                    name.to_owned()
                 },
-                sublabel: email,
+                sublabel: email.to_owned(),
                 key_id: c.key_id.clone(),
                 fingerprint: c.fingerprint.clone(),
             }
@@ -5480,57 +5480,71 @@ fn can_certify_with(summary: &CertSummary) -> bool {
 /// or revoked it. The user IDs are joined a line each, which is why a newline
 /// inside one has to be written out, or one user ID read as two. The reason a
 /// certificate was revoked is the app's own label and needs nothing.
+fn capabilities_str(summary: &CertSummary) -> &'static str {
+    const TABLE: [&str; 8] = ["-", "E", "S", "SE", "C", "CE", "CS", "CSE"];
+    let idx = (usize::from(summary.can_certify) << 2)
+        | (usize::from(summary.can_sign) << 1)
+        | usize::from(summary.can_encrypt);
+    TABLE[idx]
+}
+
 pub fn to_row(summary: &CertSummary) -> CertRow {
     let (name, email) = split_user_id(&summary.primary_user_id);
+    let user_ids: SharedString = match summary.user_ids.as_slice() {
+        [] => SharedString::new(),
+        [only] => display::text_cow(only).as_ref().into(),
+        many => {
+            let mut joined = String::with_capacity(
+                many.iter().map(String::len).sum::<usize>() + many.len().saturating_sub(1),
+            );
+            for (i, uid) in many.iter().enumerate() {
+                if i > 0 {
+                    joined.push('\n');
+                }
+                joined.push_str(&display::text_cow(uid));
+            }
+            joined.into()
+        }
+    };
     CertRow {
-        fingerprint: summary.fingerprint.clone().into(),
+        fingerprint: summary.fingerprint.as_str().into(),
         fingerprint_pretty: summary.fingerprint_pretty().into(),
-        key_id: summary.key_id.clone().into(),
-        primary_user_id: display::text(&summary.primary_user_id).into(),
-        initials: initials(&name, &email, &summary.key_id).into(),
+        key_id: summary.key_id.as_str().into(),
+        primary_user_id: display::text_cow(&summary.primary_user_id).as_ref().into(),
+        initials: initials(name, email, &summary.key_id).into(),
         tint_index: tint_index(&summary.fingerprint),
-        name: display::text(&name).into(),
-        email: display::text(&email).into(),
-        user_ids: summary
-            .user_ids
-            .iter()
-            .map(|user_id| display::text(user_id))
-            .collect::<Vec<_>>()
-            .join("\n")
-            .into(),
-        algorithm: summary.algorithm.clone().into(),
+        name: display::text_cow(name).as_ref().into(),
+        email: display::text_cow(email).as_ref().into(),
+        user_ids,
+        algorithm: summary.algorithm.as_str().into(),
         created: format_time(Some(summary.created)).into(),
         expires: format_time(summary.expires).into(),
         validity: summary.validity.as_str().into(),
-        capabilities: summary.capabilities().into(),
+        capabilities: capabilities_str(summary).into(),
         has_secret: summary.has_secret,
         authentication: summary.authentication.as_str().into(),
         is_trust_root: summary.is_trust_root,
         implicit_root: summary.implicit_root,
         sha1_blocked: summary.sha1_blocked,
         sha1_accepted: summary.sha1_accepted,
-        revocation: summary.revocation.clone().unwrap_or_default().into(),
-        revocation_note: display::text(&summary.revocation_note).into(),
+        revocation: summary.revocation.as_deref().unwrap_or("").into(),
+        revocation_note: display::text_cow(&summary.revocation_note).as_ref().into(),
         revocation_hard: summary.revocation_hard,
         card_serial: summary
             .card_serial()
-            .map(display::card_number)
-            .unwrap_or_default()
-            .into(),
+            .map(|s| SharedString::from(display::card_number(s)))
+            .unwrap_or_default(),
     }
 }
 
 /// `Alice Smith <alice@example.org>` -> `("Alice Smith", "alice@example.org")`.
-fn split_user_id(user_id: &str) -> (String, String) {
+fn split_user_id(user_id: &str) -> (&str, &str) {
     match (user_id.find('<'), user_id.rfind('>')) {
-        (Some(open), Some(close)) if close > open => (
-            user_id[..open].trim().to_string(),
-            user_id[open + 1..close].trim().to_string(),
-        ),
-        _ if user_id.contains('@') && !user_id.contains(' ') => {
-            (String::new(), user_id.trim().to_string())
+        (Some(open), Some(close)) if close > open => {
+            (user_id[..open].trim(), user_id[open + 1..close].trim())
         }
-        _ => (user_id.trim().to_string(), String::new()),
+        _ if user_id.contains('@') && !user_id.contains(' ') => ("", user_id.trim()),
+        _ => (user_id.trim(), ""),
     }
 }
 
