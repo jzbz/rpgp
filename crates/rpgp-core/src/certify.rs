@@ -227,6 +227,11 @@ pub fn certify(store: &Store, request: &CertifyRequest) -> Result<Cert> {
     // which the guard below has to see.
     let certifier = store.full_cert(&request.certifier)?;
     let target = store.lookup(&request.target)?;
+    if certifier.fingerprint() == target.fingerprint() {
+        return Err(Error::invalid(
+            "a certificate already vouches for itself; certify someone else's",
+        ));
+    }
 
     // Neither end may be a certificate its owner has withdrawn, and both are
     // checked here so that a card is never asked for its PIN on behalf of a
@@ -1598,6 +1603,35 @@ mod tests {
         store.insert(&bob).unwrap();
         let empty = CertifyRequest::new(&fingerprint, bob.fingerprint().to_hex());
         assert!(certify(&store, &empty).is_err());
+    }
+
+    #[test]
+    fn refuses_to_certify_yourself_under_any_handle_form() {
+        let (_dir, store) = scratch();
+        let alice = generate(&KeyGenRequest::new("Alice <alice@example.org>"))
+            .unwrap()
+            .cert;
+        store.insert_secret(&alice).unwrap();
+        let fingerprint = alice.fingerprint().to_hex();
+        let subkey = alice
+            .keys()
+            .subkeys()
+            .next()
+            .unwrap()
+            .key()
+            .fingerprint()
+            .to_hex();
+
+        for target in [fingerprint.to_lowercase(), alice.keyid().to_hex(), subkey] {
+            let mut same = CertifyRequest::new(&fingerprint, &target);
+            same.user_ids = vec!["Alice <alice@example.org>".to_string()];
+            let err = certify(&store, &same)
+                .expect_err(&format!("certified self via target handle {target}"));
+            assert!(
+                err.to_string().contains("already vouches for itself"),
+                "wrong error for {target}: {err}"
+            );
+        }
     }
 
     /// Withdrawing is offered for what still stands, per key: not for a
