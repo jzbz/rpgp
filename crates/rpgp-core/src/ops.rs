@@ -22,7 +22,7 @@ use sequoia_openpgp::parse::stream::{
 use sequoia_openpgp::serialize::stream::{
     Armorer, Encryptor, LiteralWriter, Message, Recipient, Signer,
 };
-use sequoia_openpgp::types::SymmetricAlgorithm;
+use sequoia_openpgp::types::{KeyFlags, SymmetricAlgorithm};
 use sequoia_openpgp::{Cert, KeyHandle};
 
 use crate::error::{Error, Result};
@@ -209,9 +209,9 @@ fn encrypt_stream(
 /// storage subkey beside its transport one.
 ///
 /// Split out so that the two filters, and everything in front of them, are
-/// written once. [`has_encryption_key`] answers the recipient picker from the
-/// same two calls, which is what stops the picker offering a certificate that
-/// [`encrypt`] then refuses.
+/// written once. [`is_encryption_key`] answers the recipient picker from the
+/// same two flags inside its single key traversal, which is what stops the
+/// picker offering a certificate that [`encrypt`] then refuses.
 fn encryption_candidates<'a>(
     valid: &ValidCert<'a>,
     storage: bool,
@@ -253,18 +253,15 @@ fn encryption_keys<'a>(
     }
 }
 
-/// Whether [`encrypt`] has anything to encrypt to here.
+/// Whether a live, non-revoked, supported key with `flags` is one [`encrypt`]
+/// will encrypt to.
 ///
-/// What [`crate::CertSummary::can_encrypt`] reports, and through it which
-/// certificates the Sign / Encrypt dialog and the notepad offer as recipients.
-/// It asks the same two filters rather than describing them a second time,
-/// because a second description is what drifted: the picker offered every
-/// certificate with either encryption flag while `encrypt` took only transport
-/// keys, so a storage-only certificate was listed, ticked, and then refused
-/// with "no usable encryption key".
-pub(crate) fn has_encryption_key(valid: &ValidCert<'_>) -> bool {
-    encryption_candidates(valid, false).next().is_some()
-        || encryption_candidates(valid, true).next().is_some()
+/// Called per key from [`crate::CertSummary::from_cert_with`]'s single
+/// `vc.keys().alive().revoked(false).supported()` traversal so `can_encrypt`
+/// stays in lockstep with [`encryption_candidates`] without walking the
+/// policy-filtered keys a second or third time.
+pub(crate) fn is_encryption_key(flags: &KeyFlags) -> bool {
+    flags.for_transport_encryption() || flags.for_storage_encryption()
 }
 
 /// The most plaintext [`decrypt_to_memory`] or [`verify_inline`] will hand

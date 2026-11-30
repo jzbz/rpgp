@@ -319,21 +319,19 @@ impl CertSummary {
             (false, true) => strictly_valid.as_ref(),
         };
 
-        // One traversal for two of the three. Each `alive()` rebuilds the whole
+        // One traversal for all three. Each `alive()` rebuilds the whole
         // policy-filtered iterator, so asking separately walked every subkey
         // once per question, and this runs once per certificate on every
-        // reload. Encryption is asked of `ops` instead, at the price of a walk
-        // of its own: "carries an encryption flag" and "is a key `encrypt` will
-        // use" were two descriptions of one rule, and the second description is
-        // precisely what drifted — the picker offered storage-only certificates
-        // that encrypting then refused. `supported()` is here for the same
-        // reason: `signing_keypair`, `certify` and the encryption filters all
-        // select local key material with it, so a key whose algorithm this
-        // build cannot use is not a capability, whatever its flags say. Their
-        // agent fallbacks do not filter on it, because the agent does the
-        // arithmetic rather than this build; for an agent-backed key of an
-        // algorithm this build lacks, the flag is therefore the narrower of the
-        // two, which is the direction a picker can afford to be wrong in.
+        // reload. Encryption is still asked of `ops` via `is_encryption_key`
+        // so the picker and `encrypt` share one rule for which encryption
+        // flags count. `supported()` is here for the same reason:
+        // `signing_keypair`, `certify` and the encryption filters all select
+        // local key material with it, so a key whose algorithm this build
+        // cannot use is not a capability, whatever its flags say. Their agent
+        // fallbacks do not filter on it, because the agent does the arithmetic
+        // rather than this build; for an agent-backed key of an algorithm this
+        // build lacks, the flag is therefore the narrower of the two, which is
+        // the direction a picker can afford to be wrong in.
         let (mut can_certify, mut can_sign, mut can_encrypt) = (false, false, false);
         if let Some(vc) = usable {
             for ka in vc.keys().alive().revoked(false).supported() {
@@ -342,8 +340,8 @@ impl CertSummary {
                 };
                 can_certify |= flags.for_certification();
                 can_sign |= flags.for_signing();
+                can_encrypt |= crate::ops::is_encryption_key(&flags);
             }
-            can_encrypt = crate::ops::has_encryption_key(vc);
         }
 
         // Read once for both fields that report it, the label and whether it
