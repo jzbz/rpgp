@@ -43,6 +43,12 @@ pub enum Sort {
     ExpiringSoonest,
 }
 
+fn cmp_ascii_icase(a: &str, b: &str) -> std::cmp::Ordering {
+    a.bytes()
+        .map(|x| x.to_ascii_lowercase())
+        .cmp(b.bytes().map(|x| x.to_ascii_lowercase()))
+}
+
 impl Sort {
     fn from_index(index: i32) -> Self {
         match index {
@@ -59,6 +65,38 @@ impl Sort {
     /// the view must not require copying the things it views.
     fn apply_to(self, all: &[CertSummary], shown: &mut [usize]) {
         let get = |i: &usize| &all[*i];
+        // When every visible primary user ID is ASCII, compare directly via
+        // byte-wise ASCII case folding with zero heap allocations. Otherwise
+        // fall back to `sort_by_cached_key` so Unicode `to_lowercase()` runs
+        // once per element rather than O(n log n) times.
+        if shown.iter().all(|i| get(i).primary_user_id.is_ascii()) {
+            match self {
+                Sort::MineFirst => shown.sort_by(|a, b| {
+                    let (ca, cb) = (get(a), get(b));
+                    cb.has_secret
+                        .cmp(&ca.has_secret)
+                        .then_with(|| cmp_ascii_icase(&ca.primary_user_id, &cb.primary_user_id))
+                }),
+                Sort::Name => shown.sort_by(|a, b| {
+                    cmp_ascii_icase(&get(a).primary_user_id, &get(b).primary_user_id)
+                }),
+                Sort::Newest => shown.sort_by(|a, b| {
+                    let (ca, cb) = (get(a), get(b));
+                    cb.created
+                        .cmp(&ca.created)
+                        .then_with(|| cmp_ascii_icase(&ca.primary_user_id, &cb.primary_user_id))
+                }),
+                // Certificates that never expire sort last rather than first: an
+                // absent date is the opposite of urgent.
+                Sort::ExpiringSoonest => shown.sort_by(|a, b| {
+                    let (ca, cb) = (get(a), get(b));
+                    (ca.expires.is_none(), ca.expires)
+                        .cmp(&(cb.expires.is_none(), cb.expires))
+                        .then_with(|| cmp_ascii_icase(&ca.primary_user_id, &cb.primary_user_id))
+                }),
+            }
+            return;
+        }
         // sort_by_cached_key, not sort_by/sort_by_key: the name key allocates,
         // and a comparator calls it on every comparison — twice, for the arms
         // that fall back to it — which is O(n log n) allocations for a list
@@ -11220,6 +11258,66 @@ mod tests {
                 assert_eq!(model.row_data(i).as_ref(), Some(want));
             }
             assert!(model.row_data(expected.len()).is_none());
+        }
+    }
+
+    #[test]
+    fn sort_apply_to_ascii_fast_path_matches_lowercase_reference() {
+        let reference = |sort: Sort, all: &[CertSummary], shown: &mut [usize]| {
+            let by_name = |c: &CertSummary| c.primary_user_id.to_lowercase();
+            match sort {
+                Sort::MineFirst => shown.sort_by_cached_key(|i| {
+                    let c = &all[*i];
+                    (std::cmp::Reverse(c.has_secret), by_name(c))
+                }),
+                Sort::Name => shown.sort_by_cached_key(|i| by_name(&all[*i])),
+                Sort::Newest => shown.sort_by_cached_key(|i| {
+                    let c = &all[*i];
+                    (std::cmp::Reverse(c.created), by_name(c))
+                }),
+                Sort::ExpiringSoonest => shown.sort_by_cached_key(|i| {
+                    let c = &all[*i];
+                    (c.expires.is_none(), c.expires, by_name(c))
+                }),
+            }
+        };
+
+        let base = CertSummary::from_cert(&generated("Base <base@example.org>").cert);
+        let ts = |secs: u64| std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        let make = |uid: &str, secret: bool, created: u64, expires: Option<u64>| {
+            let mut s = base.clone();
+            s.primary_user_id = uid.to_string();
+            s.has_secret = secret;
+            s.created = ts(created);
+            s.expires = expires.map(ts);
+            s
+        };
+
+        let ascii_list = vec![
+            make("zoe <z@example.org>", false, 100, Some(500)),
+            make("Alice <a1@example.org>", true, 200, None),
+            make("alice <a2@example.org>", true, 200, Some(300)),
+            make("Bob <b@example.org>", false, 200, Some(300)),
+            make("ALICE <a0@example.org>", false, 50, None),
+            make("charlie <c@example.org>", true, 100, Some(400)),
+        ];
+        let mut mixed_list = ascii_list.clone();
+        mixed_list.push(make("Élodie <e@example.org>", false, 150, Some(350)));
+        mixed_list.push(make("élodie <e2@example.org>", true, 150, None));
+
+        for list in [&ascii_list, &mixed_list] {
+            for sort in [
+                Sort::MineFirst,
+                Sort::Name,
+                Sort::Newest,
+                Sort::ExpiringSoonest,
+            ] {
+                let mut got: Vec<usize> = (0..list.len()).collect();
+                let mut want: Vec<usize> = (0..list.len()).collect();
+                sort.apply_to(list, &mut got);
+                reference(sort, list, &mut want);
+                assert_eq!(got, want, "mismatch for {sort:?}");
+            }
         }
     }
 }
