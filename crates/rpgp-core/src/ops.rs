@@ -149,6 +149,13 @@ fn encrypt_stream(
         }
     }
 
+    // Validate and unlock the signer before writing any armored or
+    // session-key packets into `sink`, matching `sign_detached_stream` and
+    // `sign_cleartext`.
+    let signing_key = signer
+        .map(|(cert, password)| signing_keypair(cert, password))
+        .transpose()?;
+
     let message = Message::new(sink);
     let message = Armorer::new(message).build()?;
 
@@ -181,9 +188,8 @@ fn encrypt_stream(
     // hidden recipient, whose packet names no key, would be unhidden to the
     // others by being listed, so should rPGP ever write one it has to be left
     // off.
-    let message = match signer {
-        Some((cert, password)) => {
-            let keypair = signing_keypair(cert, password)?;
+    let message = match signing_key {
+        Some(keypair) => {
             let mut signer = Signer::new(message, keypair)?;
             for recipient in recipients {
                 signer = signer.add_intended_recipient(recipient);
@@ -4051,6 +4057,10 @@ mod tests {
             )
             .is_err(),
             "sign-and-encrypt goes through the same guard"
+        );
+        assert!(
+            signed_and_encrypted.is_empty(),
+            "a refused sign-and-encrypt must write nothing"
         );
     }
 
