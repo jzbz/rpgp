@@ -1399,8 +1399,20 @@ pub fn encrypted_name(input: &Path) -> PathBuf {
 /// with [`Existing::Replace`]: the dialog has already asked about a file at
 /// that name, and stepping around it would write somewhere the user did not
 /// choose. The staging name beside either kind still comes through here.
+/// Whether any directory entry occupies `path`, including a dangling symlink.
+///
+/// Unlike [`Path::exists`], this uses `symlink_metadata` so a broken symlink
+/// or an unreadable entry is treated as present rather than absent.
+fn entry_exists(path: &Path) -> bool {
+    !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == ErrorKind::NotFound)
+}
+
 fn free_name(path: PathBuf) -> PathBuf {
-    if !path.exists() {
+    free_name_with(path, Path::exists)
+}
+
+fn free_name_with(path: PathBuf, occupied: impl Fn(&Path) -> bool) -> PathBuf {
+    if !occupied(&path) {
         return path;
     }
     let stem = path
@@ -1416,7 +1428,7 @@ fn free_name(path: PathBuf) -> PathBuf {
     };
     for n in 1..1000 {
         let candidate = parent.join(format!("{base} ({n}){ext}"));
-        if !candidate.exists() {
+        if !occupied(&candidate) {
             return candidate;
         }
     }
@@ -1619,7 +1631,10 @@ fn write_staged<T>(
     readers: Readers,
     fill: impl FnOnce(&mut BufWriter<fs::File>) -> Result<T>,
 ) -> Result<T> {
-    let (staging, file) = create_new(free_name(append_extension(output, "part")), readers)?;
+    let (staging, file) = create_new(
+        free_name_with(append_extension(output, "part"), entry_exists),
+        readers,
+    )?;
     // Declared after `staging`, so that on every way out, a panic included,
     // the file is closed before its name is removed.
     let mut sink = BufWriter::with_capacity(OUTPUT_BUFFER, file);
@@ -1636,7 +1651,7 @@ fn write_staged<T>(
     // Closed before it is renamed, so that no handle to it outlives the
     // operation.
     drop(file);
-    if existing == Existing::Refuse && output.exists() {
+    if existing == Existing::Refuse && entry_exists(output) {
         return Err(already_exists(output));
     }
     staging.rename_onto(output)?;
@@ -4931,6 +4946,65 @@ mod tests {
             result.signatures[0].fingerprint.as_deref(),
             Some(alice.fingerprint().to_hex().as_str()),
             "and the signature is still attributed to Alice"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlinks_are_stepped_around_and_never_overwritten() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let alice = generate(&KeyGenRequest::new("Alice <alice@example.org>"))
+            .unwrap()
+            .cert;
+
+        // 1. Existing::Refuse must refuse to replace a dangling symlink at output.
+        let dangling_out = dir.path().join("notes.txt");
+        symlink(dir.path().join("does-not-exist"), &dangling_out).unwrap();
+        let src = dir.path().join("plain.txt");
+        fs::write(&src, b"secret").unwrap();
+        let err = encrypt_file(
+            std::slice::from_ref(&alice),
+            &[],
+            None,
+            &src,
+            &dangling_out,
+            Existing::Refuse,
+        )
+        .expect_err("Existing::Refuse must refuse a dangling symlink");
+        assert!(
+            err.to_string().contains("already exists"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            fs::symlink_metadata(&dangling_out)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "dangling symlink must remain untouched"
+        );
+
+        // 2. A dangling .part symlink must be stepped around by staging creation.
+        let target = dir.path().join("fresh.txt.asc");
+        let dangling_part = dir.path().join("fresh.txt.asc.part");
+        symlink(dir.path().join("missing-part"), &dangling_part).unwrap();
+        encrypt_file(
+            std::slice::from_ref(&alice),
+            &[],
+            None,
+            &src,
+            &target,
+            Existing::Refuse,
+        )
+        .expect("a dangling .part symlink must be stepped around cleanly");
+        assert!(target.exists());
+        assert!(
+            fs::symlink_metadata(&dangling_part)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "dangling .part symlink must remain untouched"
         );
     }
 }
