@@ -3233,6 +3233,9 @@ fn wire_lookup(ui: &AppWindow, state: &Shared) {
             let Some(ui) = ui_weak.upgrade() else {
                 return;
             };
+            if refuse_while_busy(&ui) {
+                return;
+            }
             let outcome = {
                 let guard = lock(&state);
                 match usize::try_from(index)
@@ -3264,7 +3267,9 @@ fn wire_lookup(ui: &AppWindow, state: &Shared) {
                         },
                     );
                 }
-                Err(e) => ui.set_lookup_status(format!("Import failed: {e}").into()),
+                Err(e) => {
+                    ui.set_lookup_status(display::text(&format!("Import failed: {e}")).into())
+                }
             }
         }
     });
@@ -4512,19 +4517,23 @@ fn wire_revoke(ui: &AppWindow, state: &Shared) {
                 let sandboxed = lock(&state).choose_outputs;
                 // Staged and renamed, never copied in place; see
                 // copy_private_file.
-                ui.set_status(
-                    match ops::copy_private_file(&source, file.path()) {
-                        Ok(_) => format!(
-                            "Saved to {}. Keep it somewhere you can reach without this key.",
-                            shown_path(sandboxed, file.path())
-                        ),
-                        Err(e) => format!("Could not save the revocation certificate: {e}"),
-                    }
-                    .into(),
-                );
+                ui.set_status(save_revocation_cert_status(sandboxed, &source, file.path()).into());
             });
         }
     });
+}
+
+fn save_revocation_cert_status(sandboxed: bool, source: &Path, dest: &Path) -> String {
+    match ops::copy_private_file(source, dest) {
+        Ok(_) => format!(
+            "Saved to {}. Keep it somewhere you can reach without this key.",
+            shown_path(sandboxed, dest)
+        ),
+        Err(e) => shown_error(
+            sandboxed,
+            format!("Could not save the revocation certificate: {e}"),
+        ),
+    }
 }
 
 fn open_revoke_dialog(ui: &AppWindow, state: &Shared, certification: bool) {
@@ -11361,5 +11370,55 @@ mod tests {
         let err = run_notepad(&state, 0, "hello", -1, "", "")
             .expect_err("negative signer_index must be refused in run_notepad");
         assert_eq!(err, "Choose a key to sign with");
+    }
+
+    #[test]
+    fn lookup_import_is_refused_while_busy() {
+        i_slint_backend_testing::init_no_event_loop();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("certs.d"), dir.path().join("secrets")).unwrap();
+        let alice = generated("Alice <alice@example.org>").cert;
+        let fp = alice.fingerprint().to_hex();
+
+        let state = state_for(store);
+        let ui = window_for(&state);
+        lock(&state).lookup_results = vec![rpgp_core::keyserver::Found {
+            cert: alice,
+            source: rpgp_core::keyserver::Source::Keyserver,
+        }];
+
+        ui.set_busy(true);
+        ui.invoke_lookup_import(0);
+
+        assert!(
+            lock(&state).store.lookup(&fp).is_err(),
+            "lookup_import must not import into the store while busy"
+        );
+    }
+
+    #[test]
+    fn save_revocation_cert_status_sanitizes_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_source = dir.path().join("missing\u{202E}rev.asc");
+        let dest = dir.path().join("out.asc");
+
+        let status = save_revocation_cert_status(false, &missing_source, &dest);
+        assert!(
+            !status.contains('\u{202E}'),
+            "bidi override must be escaped in status: {status:?}"
+        );
+        assert!(
+            status.contains("U+202E"),
+            "bidi override must be written out as U+202E: {status:?}"
+        );
+
+        let portal_dest = PathBuf::from("/run/flatpak/doc/deadbeef/nonexistent/rev.asc");
+        let existing_source = dir.path().join("present.asc");
+        std::fs::write(&existing_source, b"rev").unwrap();
+        let portal_status = save_revocation_cert_status(true, &existing_source, &portal_dest);
+        assert!(
+            !portal_status.contains("/run/flatpak/doc/deadbeef"),
+            "Flatpak portal path must not leak in status: {portal_status:?}"
+        );
     }
 }
