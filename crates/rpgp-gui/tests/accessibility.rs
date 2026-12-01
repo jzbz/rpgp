@@ -4454,3 +4454,47 @@ fn certify_dialog_wraps_long_user_ids_without_eliding() {
         short_row.size().height
     );
 }
+
+#[test]
+fn long_untrusted_user_id_in_subtitle_keeps_dialog_buttons_visible() {
+    i_slint_backend_testing::init_no_event_loop();
+
+    let huge = "Mallory [U+200B] ".repeat(150);
+    fn check_buttons<C: slint::ComponentHandle>(name: &str, probe: &C, labels: [&str; 2]) {
+        use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+        let card = ElementHandle::find_by_element_id(probe, "DialogShell::card")
+            .next()
+            .unwrap_or_else(|| panic!("{name}: DialogShell::card missing"));
+        let card_bottom = card.absolute_position().y + card.size().height;
+        for label in labels {
+            let button = ElementHandle::find_by_accessible_label(probe, label)
+                .find(|e| e.accessible_role() == Some(AccessibleRole::Button))
+                .unwrap_or_else(|| panic!("{name}: {label} is not in the item tree"));
+            let button_bottom = button.absolute_position().y + button.size().height;
+            assert!(
+                button_bottom <= card_bottom,
+                "{name}: {label} ends at {button_bottom}px, past card bottom {card_bottom}px"
+            );
+        }
+    }
+
+    let delete = DeleteProbe::new().unwrap();
+    delete.set_probe_height(520.);
+    delete.set_target_name(huge.as_str().into());
+    delete.show().unwrap();
+    check_buttons("DeleteDialog", &delete, ["Cancel", "Delete key"]);
+    delete.hide().unwrap();
+
+    let certify = CertifyProbe::new().unwrap();
+    certify.set_probe_height(520.);
+    certify.set_target_name(huge.as_str().into());
+    certify.show().unwrap();
+    check_buttons("CertifyDialog", &certify, ["Cancel", "Certify"]);
+    certify.hide().unwrap();
+
+    let revoke = RevokeProbe::new().unwrap();
+    revoke.set_probe_height(520.);
+    revoke.set_target_name(huge.as_str().into());
+    revoke.show().unwrap();
+    check_buttons("RevokeDialog", &revoke, ["Cancel", "Revoke key"]);
+}

@@ -225,6 +225,7 @@ export component SelectionProbe inherits Probe {
 }
 
 export component CertifyProbe inherits Probe {
+    in-out property <string> target-name: "Alice";
     in-out property <[UserIdRow]> user-ids;
     in-out property <[string]> certifiers;
     in-out property <[string]> certifier-key-ids;
@@ -239,7 +240,7 @@ export component CertifyProbe inherits Probe {
     CertifyDialog {
         width: 100%;
         height: 100%;
-        target-name: "Alice";
+        target-name: root.target-name;
         user-ids: root.user-ids;
         certifiers: root.certifiers;
         certifier-key-ids: root.certifier-key-ids;
@@ -360,11 +361,12 @@ export component VerifyBannerProbe inherits Probe {
 }
 
 export component RevokeProbe inherits Probe {
+    in-out property <string> target-name: "Alice";
     in-out property <string> error;
     in-out property <length> probe-height: 720px;
     width: 620px;
     height: root.probe-height;
-    RevokeDialog { width: 100%; height: 100%; target-name: "Alice"; error: root.error; }
+    RevokeDialog { width: 100%; height: 100%; target-name: root.target-name; error: root.error; }
 }
 
 // The Revoke dialog as it opens for a key retired earlier, to mark it
@@ -490,6 +492,7 @@ export component OutputProbe inherits Probe {
 // reached, and the same once a delete is under way. It counts the ways it is
 // asked to close as well, since a delete under way cannot be called back.
 export component DeleteProbe inherits Probe {
+    in-out property <string> target-name: "Alice <alice@example.org>";
     in-out property <bool> busy: false;
     in-out property <int> runs: 0;
     in-out property <int> dismissals: 0;
@@ -502,7 +505,7 @@ export component DeleteProbe inherits Probe {
     DeleteDialog {
         width: 100%;
         height: 100%;
-        target-name: "Alice <alice@example.org>";
+        target-name: root.target-name;
         has-secret: true;
         has-revocation: true;
         confirm-word: "0123456789ABCDEF";

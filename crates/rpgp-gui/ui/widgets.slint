@@ -1964,11 +1964,22 @@ export component DialogShell inherits Rectangle {
                         font-size: Theme.t-xl;
                         font-weight: Theme.w-bold;
                     }
-                    if root.subtitle != "": Text {
-                        text: root.subtitle;
-                        color: Theme.text-dim;
-                        font-size: Theme.t-md;
-                        wrap: word-wrap;
+                    if root.subtitle != "": ScrollView {
+                        // Cap the subtitle height so an attacker-controlled
+                        // primary user ID interpolated into Delete, Certify, or
+                        // Revoke can never expand past the card and push
+                        // warnings or footer action buttons out of view.
+                        height: min(subtitle-text.preferred-height, 96px);
+                        content-width: self.visible-width;
+                        content-height: max(self.visible-height, subtitle-text.preferred-height);
+
+                        subtitle-text := Text {
+                            width: parent.visible-width;
+                            text: root.subtitle;
+                            color: Theme.text-dim;
+                            font-size: Theme.t-md;
+                            wrap: word-wrap;
+                        }
                     }
                 }
 
