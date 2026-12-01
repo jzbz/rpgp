@@ -905,7 +905,7 @@ export component CertifyDialog inherits DialogShell {
                     }
 
                     Rectangle {
-                        height: min(140px, max(46px, root.user-ids.length * 34px + 8px));
+                        height: min(140px, max(46px, uid-rows.preferred-height + 8px));
                         background: Theme.surface-sunken;
                         border-radius: Theme.r-sm;
                         border-width: 1px;
@@ -913,7 +913,10 @@ export component CertifyDialog inherits DialogShell {
                         clip: true;
 
                         // Worked from the keyboard as well; TickList says
-                        // how.
+                        // how. Uses a ScrollView with wrapping rows rather than
+                        // a fixed-height eliding ListView so a space-padded or
+                        // long user ID can never hide its trailing address
+                        // behind an ellipsis during certification.
                         user-id-ticks := TickList {
                             count: root.user-ids.length;
                             row-height: 34px;
@@ -923,43 +926,45 @@ export component CertifyDialog inherits DialogShell {
                             visible-height: user-id-list.visible-height;
                             toggled(index) => { root.toggle-user-id(index); }
 
-                            user-id-list := ListView {
+                            user-id-list := ScrollView {
                                 accessible-role: none;
-                                for entry[index] in root.user-ids: Rectangle {
-                                    height: user-id-ticks.row-height;
-                                    background: pick.has-hover ? Theme.hover : transparent;
+                                content-width: self.visible-width;
+                                content-height: max(self.visible-height, uid-rows.preferred-height);
 
-                                    // The row draws a tick box but is not one: without
-                                    // these a screen reader sees an unlabelled rectangle
-                                    // and cannot tell a chosen recipient from an
-                                    // unchosen one. Check declares the same set.
-                                    accessible-role: checkbox;
-                                    accessible-label: entry.text;
-                                    accessible-checkable: true;
-                                    accessible-checked: entry.selected;
-                                    // Inert while the certification runs, as
-                                    // the recipient rows are while theirs
-                                    // does. The run reads which user IDs to
-                                    // certify as it starts, and a tick
-                                    // changed after that, during a wait at a
-                                    // card's PIN prompt say, showed a choice
-                                    // other than the one being signed.
-                                    accessible-enabled: !root.busy;
-                                    accessible-action-default => {
-                                        if (!root.busy) {
-                                            root.toggle-user-id(index);
+                                uid-rows := VerticalLayout {
+                                    width: parent.visible-width;
+
+                                    for entry[index] in root.user-ids: Rectangle {
+                                        min-height: user-id-ticks.row-height;
+                                        background: pick.has-hover ? Theme.hover : transparent;
+
+                                        // The row draws a tick box but is not one: without
+                                        // these a screen reader sees an unlabelled rectangle
+                                        // and cannot tell a chosen recipient from an
+                                        // unchosen one. Check declares the same set.
+                                        accessible-role: checkbox;
+                                        accessible-label: entry.text;
+                                        accessible-checkable: true;
+                                        accessible-checked: entry.selected;
+                                        // Inert while the certification runs, as
+                                        // the recipient rows are while theirs
+                                        // does. The run reads which user IDs to
+                                        // certify as it starts, and a tick
+                                        // changed after that, during a wait at a
+                                        // card's PIN prompt say, showed a choice
+                                        // other than the one being signed.
+                                        accessible-enabled: !root.busy;
+                                        accessible-action-default => {
+                                            if (!root.busy) {
+                                                root.toggle-user-id(index);
+                                            }
                                         }
-                                    }
-
-                                    HorizontalLayout {
-                                        padding-left: Theme.s3;
-                                        padding-right: Theme.s3;
-                                        spacing: Theme.s3;
 
                                         Rectangle {
+                                            x: Theme.s3;
+                                            y: (parent.height - self.height) / 2;
                                             width: 17px;
                                             height: 17px;
-                                            y: (parent.height - self.height) / 2;
                                             border-radius: 5px;
                                             background: entry.selected ? Theme.accent : Theme.surface;
                                             border-width: 1px;
@@ -972,20 +977,26 @@ export component CertifyDialog inherits DialogShell {
                                             }
                                         }
 
-                                        Text {
-                                            text: entry.text;
-                                            color: Theme.text;
-                                            font-size: Theme.t-md;
-                                            vertical-alignment: center;
-                                            horizontal-stretch: 1;
-                                            overflow: elide;
-                                        }
-                                    }
+                                        VerticalLayout {
+                                            padding-left: Theme.s3 + 17px + Theme.s3;
+                                            padding-right: Theme.s3;
+                                            padding-top: 6px;
+                                            padding-bottom: 6px;
+                                            alignment: center;
 
-                                    pick := TouchArea {
-                                        enabled: !root.busy;
-                                        mouse-cursor: MouseCursor.pointer;
-                                        clicked => { user-id-ticks.pick(index); }
+                                            Text {
+                                                text: entry.text;
+                                                color: Theme.text;
+                                                font-size: Theme.t-md;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+
+                                        pick := TouchArea {
+                                            enabled: !root.busy;
+                                            mouse-cursor: MouseCursor.pointer;
+                                            clicked => { user-id-ticks.pick(index); }
+                                        }
                                     }
                                 }
                             }

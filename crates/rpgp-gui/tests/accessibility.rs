@@ -4420,3 +4420,37 @@ fn notepad_recipient_filter_is_disabled_while_busy() {
         "NotepadDialog recipient filter must be disabled while busy"
     );
 }
+
+#[test]
+fn certify_dialog_wraps_long_user_ids_without_eliding() {
+    i_slint_backend_testing::init_no_event_loop();
+    use i_slint_backend_testing::ElementHandle;
+
+    let padded = format!("Mallory{}<victim@example.org>", " ".repeat(90));
+    let probe = CertifyProbe::new().unwrap();
+    probe.set_user_ids(slint::ModelRc::new(slint::VecModel::from(vec![
+        UserIdRow {
+            text: "Alice <alice@example.org>".into(),
+            selected: true,
+        },
+        UserIdRow {
+            text: padded.as_str().into(),
+            selected: true,
+        },
+    ])));
+    probe.show().unwrap();
+
+    let short_row = ElementHandle::find_by_accessible_label(&probe, "Alice <alice@example.org>")
+        .next()
+        .expect("short user ID row must exist");
+    let padded_row = ElementHandle::find_by_accessible_label(&probe, &padded)
+        .next()
+        .expect("padded user ID row must exist");
+
+    assert!(
+        padded_row.size().height > short_row.size().height,
+        "a space-padded long user ID must wrap across multiple lines ({}px vs {}px)",
+        padded_row.size().height,
+        short_row.size().height
+    );
+}
