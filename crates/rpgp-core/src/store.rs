@@ -1345,37 +1345,40 @@ impl Store {
 /// incoming stubs that would displace something are taken out before the
 /// merge, which leaves three rules:
 ///
-/// - an incoming secret that is usable wins, as it did before;
-/// - an incoming stub is dropped wherever the stored copy already holds a
-///   secret for that key, so what is held survives;
-/// - anything at all is kept where the stored copy holds no secret for that
-///   key, since a stub still records that the key exists elsewhere.
+/// - a stored usable secret always survives over any incoming secret for that
+///   key, so an untrusted import carrying forged secret packets under the
+///   user's fingerprint cannot overwrite real key material on disk;
+/// - an incoming usable secret replaces a stored stub or fills in an absent
+///   secret (unencrypted incoming secrets are verified against the public key
+///   first so bogus plaintext MPIs cannot replace a stub);
+/// - an incoming stub is kept only where the stored copy holds no secret for
+///   that key, since a stub still records that the key exists elsewhere.
 ///
-/// A usable incoming secret winning is what lets a full backup replace a stub.
 /// The writers that hand back an updated copy of a stored key — revoke and the
-/// lifecycle operations — are unaffected either way, because the secrets they
-/// hand back are the ones they read from this same file.
+/// lifecycle operations — are unaffected, because the secrets they hand back
+/// are the ones they read from this same file and public packets (new user
+/// IDs, certifications, revocations) still merge normally.
 ///
-/// Two copies that are both usable are not distinguished: the incoming one
-/// wins, so re-importing a backup made under a different passphrase, or under
-/// none, still replaces the stored encryption.
-///
-/// Taking the stubs out means rebuilding the incoming certificate through
-/// [`Cert::from_packets`], so this can fail where the plain merge could not.
-/// The packets come from a certificate sequoia has already accepted and
-/// nothing but secrets is taken out of them, so there should be nothing left
-/// to reject; and an error here stops the write and leaves the stored file
-/// exactly as it was, which is the direction to fail in.
+/// Taking the displaced secrets out means rebuilding the incoming certificate
+/// through [`Cert::from_packets`], so this can fail where the plain merge
+/// could not. The packets come from a certificate sequoia has already accepted
+/// and nothing but secrets is taken out of them, so there should be nothing
+/// left to reject; and an error here stops the write and leaves the stored
+/// file exactly as it was, which is the direction to fail in.
 fn merge_secret(existing: Cert, incoming: &Cert) -> Result<Cert> {
     // Keyed by fingerprint rather than by role, so a key bound as both the
     // primary and a subkey is one entry. `keys()` walks the primary and every
     // subkey, including ones no policy accepts, which is what is wanted here:
     // an expired subkey's secret is still the user's only copy of it.
-    let held: BTreeSet<_> = existing
-        .keys()
-        .secret()
-        .map(|key| key.key().fingerprint())
-        .collect();
+    let mut held_usable = BTreeSet::new();
+    let mut held_any = BTreeSet::new();
+    for key in existing.keys().secret() {
+        let fp = key.key().fingerprint();
+        if crate::secret::is_usable(key.key().secret()) {
+            held_usable.insert(fp.clone());
+        }
+        held_any.insert(fp);
+    }
 
     // `set_filter` rejects a secret by writing the key out as a public packet,
     // which is exactly the shape the merge below has nothing to prefer. Doing
@@ -1386,7 +1389,16 @@ fn merge_secret(existing: Cert, incoming: &Cert) -> Result<Cert> {
             .clone()
             .into_tsk()
             .set_filter(move |key| {
-                crate::secret::is_usable(key.secret()) || !held.contains(&key.fingerprint())
+                let fp = key.fingerprint();
+                if held_usable.contains(&fp) {
+                    return false;
+                }
+                match key.secret() {
+                    sequoia_openpgp::packet::key::SecretKeyMaterial::Unencrypted(unencrypted) => {
+                        !key.pk_algo().is_supported() || crate::secret::belongs_to(key, unencrypted)
+                    }
+                    other => crate::secret::is_usable(other) || !held_any.contains(&fp),
+                }
             })
             .into_packets(),
     )?;
@@ -6183,5 +6195,61 @@ mod tests {
             !store.trust_roots().unwrap().contains(&fp),
             "delete with 0X prefix must clear the trust root entry"
         );
+    }
+
+    #[test]
+    fn a_forged_tsk_import_cannot_overwrite_an_existing_usable_secret_key() {
+        use sequoia_openpgp::crypto::S2K;
+        use sequoia_openpgp::crypto::mpi::SecretKeyChecksum;
+        use sequoia_openpgp::packet::key::{Encrypted, SecretKeyMaterial};
+        use sequoia_openpgp::types::{HashAlgorithm, SymmetricAlgorithm};
+
+        for password in [None, Some("correct horse")] {
+            let (dir, store) = scratch();
+            let real = stub_host(password);
+            let fp = real.fingerprint().to_hex();
+            store.insert_secret(&real).unwrap();
+            let before = secrets(&store.secret_cert(&fp).unwrap());
+
+            // Construct a forged TSK with the exact same public key packets
+            // (and therefore the same fingerprint) but bogus encrypted secret
+            // bytes under an ordinary iterated S2K that `is_usable` accepts.
+            let bogus_secret = SecretKeyMaterial::Encrypted(Encrypted::new(
+                S2K::Iterated {
+                    hash: HashAlgorithm::SHA256,
+                    salt: [0x11; 8],
+                    hash_bytes: 0x0010_0000,
+                },
+                SymmetricAlgorithm::AES256,
+                Some(SecretKeyChecksum::SHA1),
+                vec![0xDE; 64].into_boxed_slice(),
+            ));
+            let forged = with_stubs(&real, &bogus_secret, |_| true);
+            assert!(forged.is_tsk());
+
+            let bundle = dir.path().join("forged.pgp");
+            let mut bytes = Vec::new();
+            forged.as_tsk().serialize(&mut bytes).unwrap();
+            fs::write(&bundle, &bytes).unwrap();
+
+            store.import_file(&bundle).unwrap();
+
+            let after = store.secret_cert(&fp).unwrap();
+            assert_eq!(
+                secrets(&after),
+                before,
+                "forged TSK must not overwrite existing usable secret key (protected: {})",
+                password.is_some()
+            );
+            // Confirm the real primary key still unlocks and signs.
+            let primary = after
+                .primary_key()
+                .key()
+                .clone()
+                .parts_into_secret()
+                .unwrap();
+            crate::secret::keypair(primary, password)
+                .expect("stored primary key must remain usable after forged import");
+        }
     }
 }

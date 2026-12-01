@@ -401,19 +401,28 @@ fn gnupg_scalar(mpis: &[u8]) -> Option<ProtectedMPI> {
 /// secret that answers it is one the operation after this can use. On
 /// Curve25519 it answers up to the bits X25519 sets and clears in a scalar
 /// before using it, as sequoia's own path does for a canonical secret.
-fn belongs_to<R: KeyRole>(key: &Key<SecretParts, R>, secret: &Unencrypted) -> bool {
+pub(crate) fn belongs_to<R: KeyRole>(key: &Key<SecretParts, R>, secret: &Unencrypted) -> bool {
     let public = key.parts_as_public();
     let Ok(mut pair) = KeyPair::new(public.clone().role_into_unspecified(), secret.clone()) else {
         return false;
     };
+    #[allow(deprecated)]
     match key.pk_algo() {
-        PublicKeyAlgorithm::EdDSA | PublicKeyAlgorithm::ECDSA => {
+        PublicKeyAlgorithm::EdDSA
+        | PublicKeyAlgorithm::Ed25519
+        | PublicKeyAlgorithm::Ed448
+        | PublicKeyAlgorithm::ECDSA
+        | PublicKeyAlgorithm::RSAEncryptSign
+        | PublicKeyAlgorithm::RSASign => {
             let digest = [0x5a; 32];
             pair.sign(HashAlgorithm::SHA256, &digest)
                 .and_then(|signature| public.verify(&signature, HashAlgorithm::SHA256, &digest))
                 .is_ok()
         }
-        PublicKeyAlgorithm::ECDH => SessionKey::new(32)
+        PublicKeyAlgorithm::ECDH
+        | PublicKeyAlgorithm::X25519
+        | PublicKeyAlgorithm::X448
+        | PublicKeyAlgorithm::RSAEncrypt => SessionKey::new(32)
             .and_then(|sent| {
                 let opened = pair.decrypt(&public.encrypt(&sent)?, Some(sent.len()))?;
                 Ok(opened == sent)
