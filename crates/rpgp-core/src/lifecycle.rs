@@ -280,7 +280,10 @@ pub fn add_user_id(
     // rows in the list that read the same.
     if merged
         .userids()
-        .filter(|ua| String::from_utf8_lossy(ua.userid().value()) == user_id)
+        .filter(|ua| {
+            ua.self_signatures().next().is_some()
+                && String::from_utf8_lossy(ua.userid().value()) == user_id
+        })
         .any(|ua| {
             ua.userid() != &userid
                 || !matches!(
@@ -307,7 +310,8 @@ pub fn add_user_id(
         // live in `merged` and goes on to be bound again below.
         let live = |c: &Cert| {
             c.userids().any(|ua| {
-                ua.userid() == &userid
+                ua.self_signatures().next().is_some()
+                    && ua.userid() == &userid
                     && !matches!(
                         ua.revocation_status(&policy, None),
                         RevocationStatus::Revoked(_)
@@ -329,11 +333,14 @@ pub fn add_user_id(
     }
 
     // Held to the rules a new key's user IDs are, with one exception: a name
-    // the key already carries, which after the refusal above is one its owner
-    // has retired. Binding it again is the way back from retiring the wrong
-    // one, and a name made elsewhere under looser rules, as GnuPG's are, has
-    // to be able to come back as it was.
-    if !merged.userids().any(|ua| ua.userid() == &userid) {
+    // the key already carries (with a self-signature), which after the refusal
+    // above is one its owner has retired. Binding it again is the way back
+    // from retiring the wrong one, and a name made elsewhere under looser
+    // rules, as GnuPG's are, has to be able to come back as it was.
+    if !merged
+        .userids()
+        .any(|ua| ua.self_signatures().next().is_some() && ua.userid() == &userid)
+    {
         crate::keygen::check_user_id(user_id)?;
     }
 
@@ -3022,6 +3029,32 @@ mod tests {
             cert::user_ids(&updated)
                 .iter()
                 .any(|u| u.text == "Alice <alice@work.example>" && u.revoked)
+        );
+    }
+
+    #[test]
+    fn an_unsigned_user_id_appended_in_cert_d_does_not_block_add_user_id() {
+        const WORK: &str = "Alice <alice@work.example>";
+        let (_dir, store, cert) = scratch();
+        let fingerprint = cert.fingerprint().to_hex();
+
+        // A stranger appends an unsigned UserID packet to Alice's public
+        // certificate and it lands in cert-d (for example via keyserver refresh
+        // or import).
+        let (poisoned, _) = store
+            .lookup(&fingerprint)
+            .unwrap()
+            .insert_packets(Packet::from(UserID::from(WORK)))
+            .unwrap();
+        store.insert(&poisoned).unwrap();
+
+        let updated = add_user_id(&store, &fingerprint, WORK, None)
+            .expect("an unsigned third-party UserID must not block add_user_id");
+        assert!(
+            cert::user_ids(&updated)
+                .iter()
+                .any(|u| u.text == WORK && !u.revoked),
+            "the newly self-signed user ID must be live on the key"
         );
     }
 }
