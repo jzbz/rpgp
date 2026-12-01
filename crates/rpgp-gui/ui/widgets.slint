@@ -640,9 +640,9 @@ export component TrustRootCheck inherits VerticalLayout {
     in property <bool> busy: false;
     callback toggled();
 
-    // The pane's own spacing, so the two sit where they would as its direct
-    // children.
-    spacing: Theme.s4;
+    // Keep the explanation tucked under its checkbox so the two read as one
+    // control rather than separate paragraphs.
+    spacing: Theme.s1;
 
     Check {
         // Kept short: the checkbox label does not wrap, and the panel is
@@ -1139,8 +1139,11 @@ export component FingerprintCard inherits Rectangle {
         }
 
         body := VerticalLayout {
-            padding: Theme.s3;
-            spacing: 6px;
+            padding-left: Theme.s3;
+            padding-right: Theme.s3;
+            padding-top: 9px;
+            padding-bottom: 9px;
+            spacing: 4px;
 
             HorizontalLayout {
                 alignment: space-between;

@@ -631,8 +631,8 @@ export component AppWindow inherits Window {
                     if root.has-selection: ScrollView {
                     VerticalLayout {
                         width: parent.visible-width;
-                        padding: Theme.s4 + 4px;
-                        spacing: Theme.s4;
+                        padding: 14px;
+                        spacing: 10px;
                         alignment: start;
 
                         HorizontalLayout {
@@ -641,7 +641,7 @@ export component AppWindow inherits Window {
                             Monogram {
                                 initials: root.detail.initials;
                                 tint: Theme.monograms[root.detail.tint-index];
-                                size: 46px;
+                                size: 42px;
                             }
 
                             VerticalLayout {
@@ -824,8 +824,11 @@ export component AppWindow inherits Window {
 
                                         VerticalLayout {
                                             horizontal-stretch: 1;
-                                            padding: 10px;
-                                            spacing: 3px;
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            padding-top: 7px;
+                                            padding-bottom: 7px;
+                                            spacing: 2px;
                                             Text {
                                                 text: "Algorithm";
                                                 color: Theme.text-dim;
@@ -847,8 +850,11 @@ export component AppWindow inherits Window {
 
                                         VerticalLayout {
                                             horizontal-stretch: 1;
-                                            padding: 10px;
-                                            spacing: 3px;
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            padding-top: 7px;
+                                            padding-bottom: 7px;
+                                            spacing: 2px;
                                             Text {
                                                 text: "Usage";
                                                 color: Theme.text-dim;
@@ -871,8 +877,11 @@ export component AppWindow inherits Window {
 
                                         VerticalLayout {
                                             horizontal-stretch: 1;
-                                            padding: 10px;
-                                            spacing: 3px;
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            padding-top: 7px;
+                                            padding-bottom: 7px;
+                                            spacing: 2px;
                                             Text {
                                                 text: "Created";
                                                 color: Theme.text-dim;
@@ -894,8 +903,11 @@ export component AppWindow inherits Window {
 
                                         VerticalLayout {
                                             horizontal-stretch: 1;
-                                            padding: 10px;
-                                            spacing: 3px;
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            padding-top: 7px;
+                                            padding-bottom: 7px;
+                                            spacing: 2px;
                                             Text {
                                                 text: "Expires";
                                                 color: Theme.text-dim;
@@ -914,8 +926,11 @@ export component AppWindow inherits Window {
                                     Divider { }
 
                                     VerticalLayout {
-                                        padding: 10px;
-                                        spacing: Theme.s2;
+                                        padding-left: 10px;
+                                        padding-right: 10px;
+                                        padding-top: 8px;
+                                        padding-bottom: 8px;
+                                        spacing: Theme.s1 + 2px;
 
                                         FieldRow {
                                             label: "Key ID";
