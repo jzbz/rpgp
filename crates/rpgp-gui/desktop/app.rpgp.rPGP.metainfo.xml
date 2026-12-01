@@ -57,27 +57,27 @@
        new commit. -->
   <screenshots>
     <screenshot type="default">
-      <image>https://raw.githubusercontent.com/jzbz/rpgp/6ea738cb1d3be122a7c37b12fedcb36534d2da9e/packaging/screenshots/01-main-window.png</image>
+      <image>https://raw.githubusercontent.com/jzbz/rpgp/4ec2c2f130d0a75cf6bb7c073dc55ad8ff1dfdbf/packaging/screenshots/01-main-window.png</image>
       <caption>The certificate list, with Carol verified through a certification from Trent</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/jzbz/rpgp/6ea738cb1d3be122a7c37b12fedcb36534d2da9e/packaging/screenshots/02-notepad.png</image>
+      <image>https://raw.githubusercontent.com/jzbz/rpgp/4ec2c2f130d0a75cf6bb7c073dc55ad8ff1dfdbf/packaging/screenshots/02-notepad.png</image>
       <caption>Decrypting a pasted message in the notepad and verifying Bob's signature</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/jzbz/rpgp/6ea738cb1d3be122a7c37b12fedcb36534d2da9e/packaging/screenshots/03-sign-encrypt.png</image>
+      <image>https://raw.githubusercontent.com/jzbz/rpgp/4ec2c2f130d0a75cf6bb7c073dc55ad8ff1dfdbf/packaging/screenshots/03-sign-encrypt.png</image>
       <caption>Encrypting a file for Bob and Carol and signing it as Alice</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/jzbz/rpgp/6ea738cb1d3be122a7c37b12fedcb36534d2da9e/packaging/screenshots/04-new-key-pair.png</image>
+      <image>https://raw.githubusercontent.com/jzbz/rpgp/4ec2c2f130d0a75cf6bb7c073dc55ad8ff1dfdbf/packaging/screenshots/04-new-key-pair.png</image>
       <caption>Creating a passphrase-protected key pair to RFC 9580</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/jzbz/rpgp/6ea738cb1d3be122a7c37b12fedcb36534d2da9e/packaging/screenshots/05-decrypt-verify.png</image>
+      <image>https://raw.githubusercontent.com/jzbz/rpgp/4ec2c2f130d0a75cf6bb7c073dc55ad8ff1dfdbf/packaging/screenshots/05-decrypt-verify.png</image>
       <caption>Decrypting a file and checking that Bob's signature on it is good</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/jzbz/rpgp/6ea738cb1d3be122a7c37b12fedcb36534d2da9e/packaging/screenshots/06-main-window-light.png</image>
+      <image>https://raw.githubusercontent.com/jzbz/rpgp/4ec2c2f130d0a75cf6bb7c073dc55ad8ff1dfdbf/packaging/screenshots/06-main-window-light.png</image>
       <caption>The certificate list in the light style</caption>
     </screenshot>
   </screenshots>
