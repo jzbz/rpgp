@@ -588,6 +588,30 @@ fn lookup_wkd_resolving(address: &str, resolves: impl FnOnce(&str) -> bool) -> R
         )));
     }
 
+    // Reject URL syntax delimiters, explicit ports, control/whitespace
+    // characters, and non-domain hosts before DNS resolution or HTTP requests
+    // so a malformed domain can never escape `/.well-known/openpgpkey/` or
+    // port 443 in an outbound WKD request.
+    if domain.chars().any(|c| {
+        matches!(c, '/' | '\\' | '?' | '#' | ':' | '@') || c.is_whitespace() || c.is_control()
+    }) {
+        return Ok(Vec::new());
+    }
+    let Ok(parsed_direct) = reqwest::Url::parse(&direct) else {
+        return Ok(Vec::new());
+    };
+    let is_domain_host = parsed_direct
+        .host_str()
+        .is_some_and(|h| !h.starts_with('[') && h.parse::<IpAddr>().is_err());
+    if !is_domain_host
+        || parsed_direct.port().is_some()
+        || parsed_direct.fragment().is_some()
+        || !parsed_direct.username().is_empty()
+        || parsed_direct.password().is_some()
+    {
+        return Ok(Vec::new());
+    }
+
     let url = wkd_url(advanced, direct, resolves);
 
     // A host that cannot be reached, refuses, or answers with something that is
@@ -2606,6 +2630,28 @@ mod tests {
             assert!(
                 !inward(ip),
                 "{allowed} is global unicast and must be allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn wkd_rejects_url_delimiters_and_explicit_ports_before_resolving() {
+        for bad in [
+            "alice@example.org/other-path",
+            "alice@example.org\\other-path",
+            "alice@example.org?query=1",
+            "alice@example.org#fragment",
+            "alice@example.org:8443",
+            "alice@example.org extra",
+            "alice@1.1.1.1",
+        ] {
+            let found = lookup_wkd_resolving(bad, |_| {
+                panic!("malformed WKD domain {bad:?} must be rejected before DNS resolution")
+            })
+            .expect("malformed WKD domain returns nothing found without sending a request");
+            assert!(
+                found.is_empty(),
+                "{bad:?}: expected empty results, got {found:?}"
             );
         }
     }
