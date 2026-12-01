@@ -408,9 +408,124 @@ pub fn signer(cert: &Cert, key: &Key<PublicParts, UnspecifiedRole>) -> Result<Ke
         .map_err(|e| Error::invalid(format!("the agent cannot use this key: {e}")))?;
     let policy = crate::policy();
     Ok(match cert.with_policy(&policy, None) {
-        Ok(valid) => pair.with_cert(&valid),
+        Ok(valid) => pair.with_password_prompt(password_prompt(&valid, key)),
         Err(_) => pair,
     })
+}
+
+/// Format the `SETKEYDESC` passphrase prompt for `key` on `valid`, matching
+/// `KeyPair::with_cert`'s wording while escaping control/bidi/format characters
+/// in the untrusted primary user ID and capping the Assuan-escaped line length
+/// strictly below libassuan's 1000-byte limit.
+fn password_prompt(
+    valid: &sequoia_openpgp::cert::ValidCert<'_>,
+    key: &Key<PublicParts, UnspecifiedRole>,
+) -> String {
+    // Libassuan enforces ASSUAN_LINELENGTH = 1000 bytes for the full wire line
+    // `SETKEYDESC <escaped>\n` (12 bytes of framing). Keep a safety margin.
+    const MAX_ESCAPED_PROMPT_BYTES: usize = 960;
+
+    let primary_id = valid.keyid();
+    let keyid = key.keyid();
+    let created = sequoia_openpgp::types::Timestamp::try_from(key.creation_time())
+        .map(|ts| ts.to_string())
+        .unwrap_or_else(|_| crate::cert::format_time(Some(key.creation_time())));
+    let prefix = "Please enter the passphrase to unlock the OpenPGP secret key:\n";
+    let suffix = if primary_id == keyid {
+        format!("ID {keyid:X}, created {created}.")
+    } else {
+        format!("ID {keyid:X}, created {created} (main key ID {primary_id}).")
+    };
+
+    let Ok(uid) = valid.primary_userid() else {
+        return format!("{prefix}{suffix}");
+    };
+    let raw_uid = String::from_utf8_lossy(uid.userid().value());
+    let framing_escaped = sequoia_gpg_agent::assuan::escape(prefix).len()
+        + sequoia_gpg_agent::assuan::escape(&suffix).len()
+        + 3; // `%0A` separating the user ID line from `suffix`
+    let budget = MAX_ESCAPED_PROMPT_BYTES.saturating_sub(framing_escaped);
+    let safe_uid = sanitize_prompt_user_id(&raw_uid, budget);
+    if safe_uid.is_empty() {
+        format!("{prefix}{suffix}")
+    } else {
+        format!("{prefix}{safe_uid}\n{suffix}")
+    }
+}
+
+fn sanitize_prompt_user_id(raw: &str, max_escaped_bytes: usize) -> String {
+    use std::fmt::Write as _;
+
+    let mut sanitized = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        if is_prompt_hidden(c) {
+            let _ = write!(sanitized, "[U+{:04X}]", c as u32);
+        } else {
+            sanitized.push(c);
+        }
+    }
+
+    if assuan_escaped_len(&sanitized) <= max_escaped_bytes {
+        return sanitized;
+    }
+
+    const ELLIPSIS: &str = "...";
+    let target = max_escaped_bytes.saturating_sub(ELLIPSIS.len());
+    let mut out = String::new();
+    let mut escaped = 0usize;
+    for c in sanitized.chars() {
+        let step = assuan_escaped_char_len(c);
+        if escaped + step > target {
+            break;
+        }
+        out.push(c);
+        escaped += step;
+    }
+    if max_escaped_bytes >= ELLIPSIS.len() {
+        out.push_str(ELLIPSIS);
+    }
+    out
+}
+
+fn assuan_escaped_char_len(c: char) -> usize {
+    match c {
+        '%' => 3,
+        ' ' => 1,
+        n if n.is_ascii() && (n as u8) < 32 => 3,
+        _ => c.len_utf8(),
+    }
+}
+
+fn assuan_escaped_len(s: &str) -> usize {
+    s.chars().map(assuan_escaped_char_len).sum()
+}
+
+fn is_prompt_hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{AD}'
+                | '\u{600}'..='\u{605}'
+                | '\u{61C}'
+                | '\u{6DD}'
+                | '\u{70F}'
+                | '\u{890}'..='\u{891}'
+                | '\u{8E2}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{110BD}'
+                | '\u{110CD}'
+                | '\u{13430}'..='\u{1343F}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0001}'
+                | '\u{E0020}'..='\u{E007F}'
+        )
 }
 
 /// The agent's socket: the one the last connection that worked went through,
@@ -1847,5 +1962,80 @@ mod tests {
             )),
             Error::OpenPgp(_)
         ));
+    }
+
+    #[test]
+    fn password_prompt_escapes_control_and_bidi_and_fits_libassuan_line_limit() {
+        use sequoia_openpgp::cert::CertBuilder;
+
+        let spoofed_uid = "Mallory\0\nFake prompt\r\u{202E}txt.exe <m@example.org>";
+        let (spoofed, _) = CertBuilder::new()
+            .add_userid(spoofed_uid)
+            .add_signing_subkey()
+            .generate()
+            .unwrap();
+        let policy = crate::policy();
+        let valid = spoofed.with_policy(&policy, None).unwrap();
+        let subkey = spoofed
+            .keys()
+            .subkeys()
+            .next()
+            .unwrap()
+            .key()
+            .clone()
+            .role_into_unspecified();
+
+        let prompt = password_prompt(&valid, &subkey);
+        let middle = prompt.lines().nth(1).expect("user ID line");
+        assert!(!middle.contains('\0'), "NUL must be escaped: {middle:?}");
+        assert!(!middle.contains('\r'), "CR must be escaped: {middle:?}");
+        assert!(
+            !middle.contains('\u{202E}'),
+            "bidi override must be escaped: {middle:?}"
+        );
+        assert!(middle.contains("[U+0000]"));
+        assert!(middle.contains("[U+000A]"));
+        assert!(middle.contains("[U+202E]"));
+        assert!(
+            prompt.contains(&format!("ID {:X}", subkey.keyid())),
+            "subkey ID must survive sanitization: {prompt}"
+        );
+        assert!(
+            prompt.contains(&format!("(main key ID {})", valid.keyid())),
+            "main key ID must survive sanitization: {prompt}"
+        );
+
+        // A huge user ID (including `%` which triples under Assuan escaping)
+        // must be truncated so `SETKEYDESC <escaped>\n` stays < 1000 bytes.
+        for huge_uid in ["A".repeat(2000), "%".repeat(600), "é".repeat(800)] {
+            let (cert, _) = CertBuilder::new()
+                .add_userid(huge_uid)
+                .add_signing_subkey()
+                .generate()
+                .unwrap();
+            let valid = cert.with_policy(&policy, None).unwrap();
+            let subkey = cert
+                .keys()
+                .subkeys()
+                .next()
+                .unwrap()
+                .key()
+                .clone()
+                .role_into_unspecified();
+            let prompt = password_prompt(&valid, &subkey);
+            let wire = format!(
+                "SETKEYDESC {}\n",
+                sequoia_gpg_agent::assuan::escape(&prompt)
+            );
+            assert!(
+                wire.len() < 1000,
+                "SETKEYDESC wire line {} bytes exceeds libassuan 1000-byte limit",
+                wire.len()
+            );
+            assert!(
+                prompt.contains(&format!("ID {:X}", subkey.keyid())),
+                "key ID must remain intact after truncation: {prompt}"
+            );
+        }
     }
 }
