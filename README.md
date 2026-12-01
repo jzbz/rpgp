@@ -1056,13 +1056,6 @@ the badge below, and `sequoia-openpgp` is LGPL-2.0-or-later linked statically.
   <img src="docs/made-with-slint-light.svg" alt="Made with Slint" width="110">
 </picture></a>
 
-`vendor/i-slint-backend-winit` is not rPGP's code: it is Slint's winit
-backend, 1.18.1 with one fix from Slint's development branch applied until
-Slint 1.19 ships it (the root `Cargo.toml` says which, and why). It is under
-Slint's licence, as the rest of Slint is, and keeps its licence texts in its
-`LICENSES` directory and its SPDX headers. It goes with Slint 1.19, and this
-paragraph with it; the root `Cargo.toml` lists the rest of what goes.
-
 The bundled fonts (Geo, Source Code Pro, Geist) are SIL Open Font License
 1.1, which requires its text to ship with them; it sits beside them in
 `crates/rpgp-gui/ui/fonts`. Icons are Lucide, ISC, likewise.

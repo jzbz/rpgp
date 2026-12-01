@@ -334,10 +334,10 @@ fn a_secret_field_puts_nothing_on_either_clipboard() {
 /// built, as in the Flatpak on GNOME, KDE Plasma or sway, and what it copies
 /// is the notepad's whole output: up to 64 MiB of decrypted message, of which
 /// the output box is given 8 KiB because laying out more is slow. `Copier` in
-/// ui/widgets.slint says why its input has to be 0x0, out of the tree, and
-/// selected with set-selection-offsets. What reached the clipboard is read
-/// back by pasting it into an input of no size, through the testing backend's
-/// clipboard, which stands in for Slint's.
+/// ui/widgets.slint says why it uses a 0x0 `StyledText` out of the
+/// accessibility tree. What reached the clipboard is read back by pasting it
+/// into an input of no size, through the testing backend's clipboard, which
+/// stands in for Slint's.
 #[test]
 fn the_copier_copies_a_long_text_whole_and_leaves_nothing_behind() {
     i_slint_backend_testing::init_no_event_loop();
@@ -377,7 +377,7 @@ fn the_copier_copies_a_long_text_whole_and_leaves_nothing_behind() {
         None,
         "the premise: no timer is running before the copy"
     );
-    probe.invoke_copy(text.as_str().into());
+    probe.invoke_copy(slint::StyledText::from_plain_text(&text));
     assert_eq!(
         a_second_later(),
         None,

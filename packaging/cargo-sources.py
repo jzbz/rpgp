@@ -39,11 +39,8 @@ def main() -> int:
         name, version = package["name"], package["version"]
         source = package.get("source")
         if source is None:
-            # No source means a path dependency: the workspace's own crates,
-            # and the patched crate under vendor/ that the root Cargo.toml's
-            # [patch.crates-io] names, all of which arrive with the git source
-            # rather than from the registry. The vendor/ crate goes with Slint
-            # 1.19, and its mention here with it, as the root Cargo.toml says.
+            # No source means a workspace path dependency, which arrives with
+            # the git source rather than from the registry.
             continue
         if source != CRATES_IO_SOURCE:
             # A git source has no .crate at static.crates.io and no checksum

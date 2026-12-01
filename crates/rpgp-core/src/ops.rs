@@ -19,6 +19,7 @@ use sequoia_openpgp::parse::stream::{
     DecryptionHelper, DecryptorBuilder, DetachedVerifierBuilder, MessageLayer, MessageStructure,
     VerificationHelper, VerifierBuilder,
 };
+use sequoia_openpgp::policy::{Argon2Limit, S2KContext};
 use sequoia_openpgp::serialize::stream::{
     Armorer, Encryptor, LiteralWriter, Message, Recipient, Signer,
 };
@@ -1130,17 +1131,33 @@ impl DecryptionHelper for Helper<'_> {
         // below asks about, would still open. The price is remembered and
         // reported at the end if nothing does.
         let mut too_expensive = None;
-        for candidate in &self.passwords {
-            let password = Password::from(candidate.as_str());
-            for skesk in skesks {
-                if let Err(price) = self.argon2.charge(skesk) {
-                    too_expensive.get_or_insert(price);
-                    continue;
-                }
-                if let Ok((algo, session_key)) = skesk.decrypt(&password)
-                    && decrypt(algo, &session_key)
-                {
-                    return Ok(None);
+        if !skesks.is_empty() && !self.passwords.is_empty() {
+            // `Argon2Budget` enforces the per-attempt and whole-message
+            // ceiling above. `StandardPolicy`'s own Argon2 default caps `m` at
+            // 20 (1 GiB), one step below RFC 9580's `t = 1, m = 21` (2 GiB)
+            // recommendation that `Argon2Budget` admits, so widen it for that
+            // single point while keeping Sequoia's ceiling as a fallback for
+            // any future SKESK variant whose S2K `Argon2Budget` cannot inspect.
+            let mut skesk_policy = crate::policy();
+            skesk_policy.limit_argon2(Argon2Limit::new(
+                Some(S2KContext::SKESK),
+                1,
+                None,
+                MAX_ARGON2_M,
+            ));
+            for candidate in &self.passwords {
+                let password = Password::from(candidate.as_str());
+                for skesk in skesks {
+                    if let Err(price) = self.argon2.charge(skesk) {
+                        too_expensive.get_or_insert(price);
+                        continue;
+                    }
+                    if let Ok((algo, session_key)) =
+                        skesk.decrypt_with_policy(&password, &skesk_policy)
+                        && decrypt(algo, &session_key)
+                    {
+                        return Ok(None);
+                    }
                 }
             }
         }
@@ -2099,7 +2116,7 @@ mod tests {
                 _ => None,
             })
             .expect("a password-only message is sealed with a v4 SKESK");
-        let (payload_algo, session_key) = sealed.decrypt(password).unwrap();
+        let (payload_algo, session_key) = sealed.decrypt_with_policy(password, &policy()).unwrap();
         let replacement = SKESK4::with_password(
             payload_algo,
             sealed.symmetric_algo(),

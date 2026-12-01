@@ -24,14 +24,7 @@ rpgp-core.workspace = true
 # draws through wgpu (Vulkan on Linux, Metal on macOS) instead of femtovg's
 # OpenGL path, which is deprecated on macOS. renderer-software stays enabled as
 # a fallback for machines without a usable GPU: SLINT_BACKEND=winit-software.
-#
-# Exactly 1.18.1, as are slint-build and i-slint-backend-testing below, for as
-# long as the root Cargo.toml patches Slint's winit backend: the patch is that
-# version's crate, and cargo only warns when a newer slint leaves it unused,
-# which would quietly take copy and paste out of the Flatpak's text fields
-# again. With Slint 1.19 the patch goes, and the three go back to plain
-# version requirements; the root Cargo.toml says how.
-slint = { version = "=1.18.1", default-features = false, features = [
+slint = { version = "1.19", default-features = false, features = [
     "std",
     "compat-1-2",
     "accessibility",
@@ -107,8 +100,7 @@ x11rb = { version = "0.13", default-features = false, features = ["res"] }
 [dev-dependencies]
 # ElementHandle::accessible_value, to assert on what the accessibility tree
 # actually publishes rather than trusting that input-type is enough.
-# Exactly 1.18.1 while Slint's winit backend is patched; see slint above.
-i-slint-backend-testing = "=1.18.1"
+i-slint-backend-testing = "1.19"
 # A real store on disk for the reload tests: read_store takes a Store, and the
 # badges it stitches come from four separate files in one.
 tempfile = "3"
@@ -137,8 +129,7 @@ name = "keystroke"
 harness = false
 
 [build-dependencies]
-# Exactly 1.18.1 while Slint's winit backend is patched; see slint above.
-slint-build = "=1.18.1"
+slint-build = "1.19"
 
 # Windows only, and a build dependency, so it never enters the shipped binary
 # or any other platform's graph. Without it the .exe has no resource section at

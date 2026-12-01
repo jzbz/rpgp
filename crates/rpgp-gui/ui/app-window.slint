@@ -295,7 +295,7 @@ export component AppWindow inherits Window {
     callback copy-value(string);
     /// Put `text` on Slint's own clipboard, for the Copy buttons of a window
     /// on Wayland that arboard cannot serve; see src/clipboard.rs.
-    public function copy-through-slint(text: string) {
+    public function copy-through-slint(text: styled-text) {
         copier.copy(text);
     }
     callback filter-recipients(string);

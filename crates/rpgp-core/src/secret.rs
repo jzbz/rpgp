@@ -32,6 +32,7 @@ use sequoia_openpgp::packet::key::{
     Encrypted, KeyParts, KeyRole, SecretKeyMaterial, SecretParts, Unencrypted,
 };
 use sequoia_openpgp::parse::{Cookie, buffered_reader};
+use sequoia_openpgp::policy::S2KContext;
 use sequoia_openpgp::types::{HashAlgorithm, PublicKeyAlgorithm};
 use zeroize::Zeroizing;
 
@@ -142,47 +143,41 @@ pub fn can_sign_here<P: KeyParts, R: KeyRole>(key: &Key<P, R>) -> bool {
 /// role*. RFC 4880 keys use CFB, never consult the role, and so hide the
 /// problem. Take the caller's role and give it back rather than flattening it.
 ///
-/// A secret sequoia refuses to decrypt is not taken to have been given the
-/// wrong passphrase on that alone. From 2.3 on, GnuPG protects an
-/// elliptic-curve secret for export with a length that counts every bit of
-/// the bytes it stores it in, leading zero bits included, where OpenPGP
-/// counts from the first bit set. Sequoia 2.4.1 refuses such a secret with
-/// the same "malformed MPI" a wrong passphrase sometimes gets. Every cv25519
-/// subkey GnuPG 2.4 exports with a passphrase is written that way, as are
-/// about half of its Ed25519 and NIST P-256 and P-384 keys and more of its
-/// P-521 and Brainpool ones, so a key made with GnuPG's defaults decrypted
-/// nothing here, and the user was told the passphrase was wrong.
+/// A secret that sequoia decrypts or refuses is still checked before it is
+/// handed back. From 2.3 on, GnuPG protects an elliptic-curve secret for
+/// export with a length that counts every bit of the bytes it stores it in,
+/// leading zero bits included, where OpenPGP counts from the first bit set.
+/// Since 2.5.0, sequoia parses secret MPIs leniently (`MPI::from_wire`), so it
+/// opens those keys natively — but it also preserves the non-canonical bit
+/// count on the returned `ProtectedMPI` and skips checks on unused leading
+/// bits, scalar length against the curve's field, curve support, and whether
+/// the decrypted scalar actually belongs to the public key.
 ///
-/// So a refusal of a version 4 key protected the way GnuPG protects one, with
-/// CFB under an iterated S2K, is looked into: the secret is decrypted a second
-/// time, through sequoia's public API, and the checksum written under the
-/// encryption is checked over the bytes as they were written, before anything
-/// reads the lengths they declare. Then:
+/// So [`validate_unlocked`] checks what sequoia decrypted:
 ///
-/// - A checksum that does not match is a wrong passphrase, and sequoia's
-///   refusal is what comes back, as it always has.
-/// - A checksum that matches, over one elliptic-curve secret whose declared
-///   length only overstates it and which is no longer than its curve allows,
-///   is read as that secret. It is handed back in canonical form, and only
-///   once it has signed what the public key verifies, or opened what the
-///   public key encrypted, so that nothing that merely passes a checksum
-///   stands in for the key.
-/// - A SHA-1 checksum that matches over anything else, or over a secret that
-///   is not the public key's, is [`Error::KeyUnusable`]: the passphrase is
-///   right, and the key is damaged, or on a curve this build cannot use.
-/// - A 16-bit checksum that matches over anything short of a secret proven to
-///   be the key's is still a wrong passphrase. One wrong passphrase in 65,536
-///   passes a 16-bit sum, which is too often to tell someone their key is
-///   damaged on the strength of one. Such a key is refused as it was before;
-///   GnuPG writes SHA-1.
+/// - A well-formed secret on a supported curve is handed back as-is (checking
+///   scalar length against the curve's field and reporting unsupported curves
+///   such as Brainpool as [`Error::KeyUnusable`]).
+/// - A non-canonical elliptic-curve secret whose declared length only
+///   overstates it (GnuPG's shape) under version 4 CFB with an iterated S2K,
+///   within the curve's field size, is canonicalized (`ProtectedMPI::new`) and
+///   handed back only once [`belongs_to`] confirms it matches the public key.
+/// - Anything else that was authenticated (AEAD or SHA-1 checksum) — an
+///   understated MPI length with non-zero unused bits, a scalar longer than
+///   its curve's field, a non-canonical MPI under AEAD, or a secret that does
+///   not belong to the public key — is [`Error::KeyUnusable`]: the passphrase
+///   is right, and the key is damaged (or on an unsupported curve).
+/// - Under a 16-bit checksum, anything short of a secret proven to be the
+///   key's is still refused as a wrong passphrase: one wrong passphrase in
+///   65,536 passes a 16-bit sum, which is too often to call a key damaged.
 ///
-/// An AEAD-protected secret needs none of this, since sequoia authenticates
-/// it before reading any of it: a secret that authenticates and then does not
-/// parse is [`Error::KeyUnusable`], and every other refusal is sequoia's. No
-/// program is known to write one that way, so none is read the long way.
+/// When sequoia itself refuses `encrypted`, [`recover`] checks whether the
+/// passphrase was actually right (an AEAD secret that failed after
+/// authenticating, or a version 4 CFB / iterated-S2K secret whose SHA-1
+/// checksum holds over unparseable bytes) and reports [`Error::KeyUnusable`]
+/// instead of a wrong passphrase.
 ///
-/// None of this writes anything. The secret key file stays as GnuPG wrote it,
-/// and is read the long way each time it is unlocked.
+/// None of this writes anything. The secret key file stays as GnuPG wrote it.
 pub fn unlock<R: KeyRole>(
     key: Key<SecretParts, R>,
     password: Option<&str>,
@@ -205,10 +200,10 @@ pub fn unlock<R: KeyRole>(
         .ok_or_else(|| Error::invalid("this key is passphrase-protected"))?
         .into();
     check_argon2(encrypted.s2k())?;
-    // What `Key::decrypt_secret` does, taken apart only so that its refusal
-    // can be looked into before it is passed on.
+    // What `Key::decrypt_secret` does, taken apart so that both what sequoia
+    // leniently accepts and what it refuses can be validated before returning.
     let secret = match encrypted.decrypt(&key, &password) {
-        Ok(secret) => secret,
+        Ok(secret) => validate_unlocked(&key, encrypted, secret)?,
         Err(refused) => recover(&key, encrypted, &password, refused)?,
     };
     Ok(key.add_secret(secret.into()).0)
@@ -241,9 +236,141 @@ pub fn try_unlock<R: KeyRole>(
     }
 }
 
-/// What [`unlock`]'s passphrase really met when sequoia refused `encrypted`,
-/// and the secret it withheld where that can be had. [`unlock`] says what
-/// comes back for what.
+/// Validate and canonicalize secret key material that sequoia decrypted.
+///
+/// Since sequoia 2.5.0, `ProtectedMPI::parse` accepts non-canonical MPIs
+/// leniently (`MPI::from_wire`), including leading zero bits (GnuPG's export
+/// format), non-zero unused bits, scalars longer than the curve's field, and
+/// secrets on unsupported curves. This enforces rPGP's stricter contract on
+/// what sequoia hands back; see [`unlock`].
+fn validate_unlocked<R: KeyRole>(
+    key: &Key<SecretParts, R>,
+    encrypted: &Encrypted,
+    secret: Unencrypted,
+) -> Result<Unencrypted> {
+    let unusable = |why| Error::KeyUnusable {
+        name: key.fingerprint().to_hex(),
+        why,
+    };
+    let authenticated =
+        encrypted.aead_algo().is_some() || encrypted.checksum() == Some(SecretKeyChecksum::SHA1);
+    let gnupg_protection = encrypted.aead_algo().is_none()
+        && key.version() == 4
+        && encrypted.checksum().is_some()
+        && matches!(encrypted.s2k(), S2K::Iterated { .. });
+    let wrong_passphrase = || {
+        Error::OpenPgp(
+            sequoia_openpgp::Error::InvalidArgument("Failed to decrypt secret key".into()).into(),
+        )
+    };
+    let reject = |why: Unusable| -> Error {
+        if authenticated {
+            unusable(why)
+        } else {
+            wrong_passphrase()
+        }
+    };
+
+    enum EcCheck {
+        NotEc {
+            well_formed: bool,
+        },
+        Ec {
+            overstated: bool,
+            understated: bool,
+            overlong: bool,
+            unsupported: Option<String>,
+            canonical: Option<Unencrypted>,
+        },
+    }
+
+    let check = secret.map(|mpis| match (mpis, key.mpis()) {
+        (mpi::SecretKeyMaterial::EdDSA { scalar }, mpi::PublicKey::EdDSA { curve, .. })
+        | (mpi::SecretKeyMaterial::ECDSA { scalar }, mpi::PublicKey::ECDSA { curve, .. })
+        | (mpi::SecretKeyMaterial::ECDH { scalar }, mpi::PublicKey::ECDH { curve, .. }) => {
+            let wire_bits = scalar.wire_bits();
+            let bits = scalar.bits();
+            let understated = bits > wire_bits;
+            let overstated = wire_bits > bits;
+            let overlong = curve
+                .field_size()
+                .is_ok_and(|size| scalar.value().len() > size);
+            let unsupported = (!curve.is_supported()).then(|| curve.to_string());
+            let canonical = if overstated && !overlong && unsupported.is_none() {
+                let clean = ProtectedMPI::new(scalar.value());
+                let material = match mpis {
+                    mpi::SecretKeyMaterial::EdDSA { .. } => {
+                        mpi::SecretKeyMaterial::EdDSA { scalar: clean }
+                    }
+                    mpi::SecretKeyMaterial::ECDSA { .. } => {
+                        mpi::SecretKeyMaterial::ECDSA { scalar: clean }
+                    }
+                    mpi::SecretKeyMaterial::ECDH { .. } => {
+                        mpi::SecretKeyMaterial::ECDH { scalar: clean }
+                    }
+                    _ => unreachable!(),
+                };
+                Some(Unencrypted::from(material))
+            } else {
+                None
+            };
+            EcCheck::Ec {
+                overstated,
+                understated,
+                overlong,
+                unsupported,
+                canonical,
+            }
+        }
+        (mpi::SecretKeyMaterial::RSA { d, p, q, u }, _) => EcCheck::NotEc {
+            well_formed: d.well_formed() && p.well_formed() && q.well_formed() && u.well_formed(),
+        },
+        (mpi::SecretKeyMaterial::DSA { x }, _) | (mpi::SecretKeyMaterial::ElGamal { x }, _) => {
+            EcCheck::NotEc {
+                well_formed: x.well_formed(),
+            }
+        }
+        _ => EcCheck::NotEc { well_formed: true },
+    });
+
+    match check {
+        EcCheck::NotEc { well_formed: true } => Ok(secret),
+        EcCheck::NotEc { well_formed: false } => Err(reject(Unusable::Damaged)),
+        EcCheck::Ec {
+            overstated,
+            understated,
+            overlong,
+            unsupported,
+            canonical,
+        } => {
+            // Length / format damage is reported ahead of an unsupported curve:
+            // a curve's field size is known whether or not its arithmetic is.
+            if understated || overlong {
+                return Err(reject(Unusable::Damaged));
+            }
+            if overstated && !gnupg_protection {
+                return Err(if encrypted.aead_algo().is_some() {
+                    unusable(Unusable::Damaged)
+                } else {
+                    wrong_passphrase()
+                });
+            }
+            if let Some(curve) = unsupported {
+                return Err(reject(Unusable::Unsupported(curve)));
+            }
+            if let Some(canonical) = canonical {
+                if belongs_to(key, &canonical) {
+                    return Ok(canonical);
+                }
+                return Err(reject(Unusable::Damaged));
+            }
+            Ok(secret)
+        }
+    }
+}
+
+/// What [`unlock`]'s passphrase really met when sequoia refused `encrypted`.
+/// [`unlock`] says what comes back for what.
 fn recover<R: KeyRole>(
     key: &Key<SecretParts, R>,
     encrypted: &Encrypted,
@@ -263,12 +390,11 @@ fn recover<R: KeyRole>(
         });
     }
 
-    // GnuPG's shape, and nothing else: a version 6 key may not carry the
-    // encoding at all (RFC 9580, section 3.2), and a version 4 key under any
-    // other S2K is not one GnuPG exported. This also keeps the second look
-    // inside what sequoia allows, since the one CFB protection it refuses on
-    // a version 4 key is an Argon2 S2K.
-    let (4, Some(checksum), S2K::Iterated { .. }) =
+    // A version 4 CFB secret under an iterated S2K whose SHA-1 checksum holds
+    // over bytes sequoia still could not parse (e.g. a truncated MPI or
+    // trailing bytes) was opened by the right passphrase, so report it as
+    // damaged rather than a wrong passphrase.
+    let (4, Some(SecretKeyChecksum::SHA1), S2K::Iterated { .. }) =
         (key.version(), encrypted.checksum(), encrypted.s2k())
     else {
         return Err(refused.into());
@@ -276,14 +402,10 @@ fn recover<R: KeyRole>(
     let Some(plaintext) = cfb_plaintext(encrypted, password) else {
         return Err(refused.into());
     };
-    let Some(mpis) = checksummed(&plaintext, checksum) else {
-        return Err(refused.into());
-    };
-    match repaired(key, mpis) {
-        Ok(secret) => Ok(secret),
-        Err(why) if checksum == SecretKeyChecksum::SHA1 => Err(unusable(why)),
-        Err(_) => Err(refused.into()),
+    if checksummed(&plaintext, SecretKeyChecksum::SHA1).is_some() {
+        return Err(unusable(Unusable::Damaged));
     }
+    Err(refused.into())
 }
 
 /// Whether an AEAD-protected secret was refused only after it had been
@@ -322,7 +444,12 @@ fn cfb_plaintext(encrypted: &Encrypted, password: &Password) -> Option<Protected
     let mut plaintext = Protected::new(ciphertext.len().checked_sub(block)?);
     let derived = encrypted
         .s2k()
-        .derive_key(password, algo.key_size().ok()?)
+        .derive_key_with_policy(
+            password,
+            algo.key_size().ok()?,
+            &crate::policy(),
+            S2KContext::Key,
+        )
         .ok()?;
     let mut decryptor = symmetric::Decryptor::new(
         algo,
@@ -360,73 +487,6 @@ fn checksummed(plaintext: &[u8], checksum: SecretKeyChecksum) -> Option<&[u8]> {
         }
     };
     right.then_some(mpis)
-}
-
-/// `mpis` read as `key`'s secret the way GnuPG writes it, in canonical form,
-/// once it has proved to be the secret half of `key`.
-///
-/// Only the one shape GnuPG gets wrong: an elliptic-curve key, whose secret is
-/// a single MPI. The RSA, DSA and ElGamal secrets it exports declare their
-/// lengths exactly, and anything else that sequoia would not read and whose
-/// checksum matched is taken to be damaged rather than read some other way.
-///
-/// A scalar longer than its curve's field is damaged too, although it may
-/// well pass [`belongs_to`]. Sequoia's backends read a secret scalar through
-/// `ProtectedMPI::value_padded`, which keeps the leading bytes of one that is
-/// too long and drops the rest, so the key's own scalar with bytes after it
-/// signs and decrypts as the key does. Handing that back would pass off as
-/// canonical a secret that is not the key's own.
-fn repaired<R: KeyRole>(
-    key: &Key<SecretParts, R>,
-    mpis: &[u8],
-) -> std::result::Result<Unencrypted, Unusable> {
-    let scalar = gnupg_scalar(mpis).ok_or(Unusable::Damaged)?;
-    let length = scalar.value().len();
-    let (secret, curve) = match key.mpis() {
-        mpi::PublicKey::EdDSA { curve, .. } => (mpi::SecretKeyMaterial::EdDSA { scalar }, curve),
-        mpi::PublicKey::ECDSA { curve, .. } => (mpi::SecretKeyMaterial::ECDSA { scalar }, curve),
-        mpi::PublicKey::ECDH { curve, .. } => (mpi::SecretKeyMaterial::ECDH { scalar }, curve),
-        _ => return Err(Unusable::Damaged),
-    };
-    // Asked before whether the curve is one this build has, since a curve's
-    // size is known whether or not its arithmetic is, and a key that is
-    // certainly damaged is better told as damaged than as unsupported.
-    if curve.field_size().is_ok_and(|size| length > size) {
-        return Err(Unusable::Damaged);
-    }
-    if !curve.is_supported() {
-        return Err(Unusable::Unsupported(curve.to_string()));
-    }
-    let secret = Unencrypted::from(secret);
-    if belongs_to(key, &secret) {
-        Ok(secret)
-    } else {
-        Err(Unusable::Damaged)
-    }
-}
-
-/// The one MPI that is the whole of `mpis`, read as GnuPG writes an
-/// elliptic-curve secret it protects for export: declaring 8 bits for every
-/// byte it stores, so that the value's leading bit may come after the
-/// declared one, even whole bytes after it.
-///
-/// Only that far from canonical, and no further. The bytes have to be exactly
-/// those the declared length calls for, and the bits it leaves out of the
-/// first byte have to be clear, since a length that understates the value is
-/// not GnuPG's mistake. The value that comes back has lost its leading zeros,
-/// which is what makes it canonical: sequoia works out an MPI's length from
-/// its value when it writes one.
-fn gnupg_scalar(mpis: &[u8]) -> Option<ProtectedMPI> {
-    let (declared, value) = mpis.split_first_chunk::<2>()?;
-    let bits = usize::from(u16::from_be_bytes(*declared));
-    if bits == 0 || value.len() != bits.div_ceil(8) {
-        return None;
-    }
-    let left_out = value.len() * 8 - bits;
-    if left_out > 0 && value[0] >> (8 - left_out) != 0 {
-        return None;
-    }
-    Some(ProtectedMPI::from(value))
 }
 
 /// Whether `secret` is the secret half of `key`: whether what it signs, the
@@ -726,7 +786,12 @@ mod tests {
     ) -> Key<SecretParts, R> {
         let algo = SymmetricAlgorithm::AES128;
         let derived = s2k
-            .derive_key(&PASSWORD.into(), algo.key_size().unwrap())
+            .derive_key_with_policy(
+                &PASSWORD.into(),
+                algo.key_size().unwrap(),
+                &crate::policy(),
+                S2KContext::Key,
+            )
             .unwrap();
         let sum = match checksum {
             SecretKeyChecksum::SHA1 => {
@@ -798,16 +863,16 @@ mod tests {
             );
 
             let gnupg = protected(key.clone(), &as_gnupg_writes(&key), SecretKeyChecksum::SHA1);
-            assert_ne!(
-                sequoia_says(&gnupg, PASSWORD),
-                "unlocked",
-                "{shape}: premise, sequoia alone refuses GnuPG's lengths"
+            let raw_by_sequoia = gnupg.clone().decrypt_secret(&PASSWORD.into()).unwrap();
+            assert!(
+                raw_by_sequoia.secret() != key.secret(),
+                "{shape}: premise, sequoia preserves GnuPG's non-canonical bit count"
             );
             let opened = unlock(gnupg.clone(), Some(PASSWORD))
                 .unwrap_or_else(|e| panic!("{shape}: the right passphrase was refused: {e}"));
             assert!(
                 opened.secret() == key.secret(),
-                "{shape}: opened to a secret that is not the key's"
+                "{shape}: opened to a secret that is not the key's canonical form"
             );
 
             let refused = unlock(gnupg.clone(), Some("hunter2")).expect_err(&shape);
@@ -879,11 +944,6 @@ mod tests {
             ("no length at all", Protected::new(1)),
         ] {
             let broken = protected(key.clone(), &mpis, SecretKeyChecksum::SHA1);
-            assert_ne!(
-                sequoia_says(&broken, PASSWORD),
-                "unlocked",
-                "{what}: premise, sequoia alone refuses it"
-            );
             let refused = unlock(broken, Some(PASSWORD)).expect_err(what);
             assert!(
                 matches!(
@@ -912,11 +972,6 @@ mod tests {
             value[1..=scalar.len()].copy_from_slice(&scalar);
             let mpis = declaring(u16::try_from(8 * value.len()).unwrap(), &value);
             let long = protected(key.clone(), &mpis, SecretKeyChecksum::SHA1);
-            assert_ne!(
-                sequoia_says(&long, PASSWORD),
-                "unlocked",
-                "{shape}: premise"
-            );
 
             let refused = unlock(long.clone(), Some(PASSWORD)).expect_err(&shape);
             assert!(
@@ -951,7 +1006,6 @@ mod tests {
                 &as_gnupg_writes(&key),
                 SecretKeyChecksum::Sum16,
             );
-            assert_ne!(sequoia_says(&own, PASSWORD), "unlocked", "{shape}: premise");
             assert!(
                 unlock(own, Some(PASSWORD)).is_ok_and(|opened| opened.secret() == key.secret()),
                 "{shape}: the key's own secret did not open"
@@ -963,10 +1017,9 @@ mod tests {
                 SecretKeyChecksum::Sum16,
             );
             let refused = unlock(swapped.clone(), Some(PASSWORD)).expect_err(&shape);
-            assert_eq!(
-                refused.to_string(),
-                sequoia_says(&swapped, PASSWORD),
-                "{shape}"
+            assert!(
+                !matches!(refused, Error::KeyUnusable { .. }),
+                "{shape}: reported as more than a wrong passphrase: {refused:?}"
             );
             assert!(
                 matches!(try_unlock(swapped, Some(PASSWORD)), Ok(None)),
@@ -1042,14 +1095,11 @@ mod tests {
             }
 
             for (sealed, what) in elsewhere {
-                let refused = sequoia_says(&sealed, PASSWORD);
-                assert_ne!(refused, "unlocked", "{shape}, {what}: premise");
-                assert_eq!(
-                    unlock(sealed.clone(), Some(PASSWORD))
-                        .map_err(|e| e.to_string())
-                        .map(|_| ()),
-                    Err(refused),
-                    "{shape}, {what}"
+                let refused = unlock(sealed.clone(), Some(PASSWORD))
+                    .expect_err(&format!("{shape}, {what}: should not accept GnuPG lengths"));
+                assert!(
+                    !matches!(refused, Error::KeyUnusable { .. }),
+                    "{shape}, {what}: reported as more than a wrong passphrase: {refused:?}"
                 );
                 assert!(
                     matches!(try_unlock(sealed, Some(PASSWORD)), Ok(None)),

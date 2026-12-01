@@ -17,16 +17,15 @@
 //!
 //! On Wayland, Slint's clipboard is smithay-clipboard on the event loop's own
 //! connection, over the core `wl_data_device` protocol, which every
-//! compositor offers every client. Slint 1.17 copied that way, and 1.19 does
-//! again; 1.18 gave its text fields arboard with nothing behind it, so until
-//! 1.19 it is the patched winit backend the root Cargo.toml names. Going
-//! through it, rather than through a smithay-clipboard of rPGP's own as the
-//! Copy buttons once did, keeps the process to one `wl_data_device`, which is
-//! all mutter serves: it keeps only a client's newest data device, and offers
-//! the clipboard only to the devices there when the window took focus. With
-//! the Copy buttons' second device, Slint's text fields could copy out but
-//! not paste in, which is how the Flatpak shipped with Slint 1.17.1 behaved
-//! on GNOME (measured on a nested mutter 51.1).
+//! compositor offers every client (restored in Slint 1.19 via
+//! slint-ui/slint#14248). Going through it, rather than through a
+//! smithay-clipboard of rPGP's own as the Copy buttons once did, keeps the
+//! process to one `wl_data_device`, which is all mutter serves: it keeps only
+//! a client's newest data device, and offers the clipboard only to the devices
+//! there when the window took focus. With the Copy buttons' second device,
+//! Slint's text fields could copy out but not paste in, which is how the
+//! Flatpak shipped with Slint 1.17.1 behaved on GNOME (measured on a nested
+//! mutter 51.1).
 //!
 //! What the notepad copies can be a decrypted message, so it goes out marked
 //! private: with each platform's hint asking clipboard managers to leave it
@@ -433,7 +432,7 @@ pub fn copy(
         // notepad's output goes through this same clipboard.
         #[cfg(wayland_target)]
         Step::ThroughSlint(text) => {
-            ui.invoke_copy_through_slint(text.into());
+            ui.invoke_copy_through_slint(slint::StyledText::from_plain_text(&text));
             Ok(unmarked(content))
         }
     }
@@ -717,8 +716,8 @@ pub(crate) fn through_slint() {
     CLIPBOARD.with(|slot| *slot.borrow_mut() = Clipboard::Slint);
 }
 
-// Where no window can be on Wayland only the guard's test and the lockfile's
-// run: the rest exists only where one can.
+// Where no window can be on Wayland only the guard's test runs: the rest
+// exists only where one can.
 #[cfg(test)]
 mod tests {
     use super::{CLIPBOARD, Clipboard, attach};
@@ -1005,117 +1004,5 @@ mod tests {
             CLIPBOARD.with(|slot| matches!(*slot.borrow(), Clipboard::NoWindow)),
             "dropping the guard must let go of the clipboard"
         );
-    }
-
-    /// Slint's winit backend is the patched one under vendor/ for as long as
-    /// rPGP is on Slint 1.18, and the patch is gone once it is on 1.19.
-    ///
-    /// cargo applies a [patch] only while the graph asks for the very version
-    /// it names, and otherwise warns and records it in Cargo.lock as
-    /// `[[patch.unused]]`. A slint that moved to a 1.18.x without
-    /// slint-ui/slint#14248 would quietly take copy and paste out of the
-    /// Flatpak's text fields again, which this catches on top of the =1.18.1
-    /// pins. Only `[[package]]` tables count as the package: an unused patch's
-    /// table also names the crate with no source line. On 1.19, which carries
-    /// the fix itself, it fails until vendor/ and the [patch] are gone, as
-    /// the root Cargo.toml asks.
-    #[test]
-    fn the_winit_backend_is_the_patched_one_until_slint_1_19() {
-        let lock = include_str!("../../../Cargo.lock");
-        let tables = lock_tables(lock);
-        let packages = |name: &str| -> Vec<&LockTable> {
-            tables
-                .iter()
-                .filter(|table| table.kind == "package" && table.name == name)
-                .collect()
-        };
-        let unused = tables
-            .iter()
-            .any(|table| table.kind == "patch.unused" && table.name == "i-slint-backend-winit");
-
-        let slint = packages("slint");
-        assert_eq!(slint.len(), 1, "expected one slint in Cargo.lock");
-        let mut version = slint[0].version.split('.').map(|part| part.parse::<u32>());
-        let (major, minor) = match (version.next(), version.next()) {
-            (Some(Ok(major)), Some(Ok(minor))) => (major, minor),
-            _ => panic!("slint's version in Cargo.lock reads {:?}", slint[0].version),
-        };
-        let winit = packages("i-slint-backend-winit");
-        assert_eq!(
-            winit.len(),
-            1,
-            "expected one i-slint-backend-winit in Cargo.lock"
-        );
-
-        if (major, minor) < (1, 19) {
-            assert!(
-                !unused,
-                "Cargo.lock records the patched winit backend under vendor/ as unused, so the \
-                 graph has crates.io's, without slint-ui/slint#14248, and the Flatpak's text \
-                 fields cannot copy or paste: the patch has to be the very version slint {} \
-                 asks for",
-                slint[0].version
-            );
-            assert_eq!(
-                (winit[0].version, winit[0].source),
-                ("1.18.1", None),
-                "i-slint-backend-winit must be the patched crate under vendor/, not crates.io's"
-            );
-        } else {
-            let vendored = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../vendor/i-slint-backend-winit");
-            assert!(
-                !unused && !vendored.exists(),
-                "slint {} carries slint-ui/slint#14248 itself: delete vendor/ and the root \
-                 Cargo.toml's [patch.crates-io] table with the comment above it; delete this \
-                 test with the LockTable and lock_tables helpers only it uses, and its \
-                 mention in the comment over this tests module; turn the three =1.18.1 pins \
-                 in crates/rpgp-gui/Cargo.toml (slint, i-slint-backend-testing, slint-build) \
-                 back into plain 1.19 requirements, and take out the comments there that \
-                 explain the pins; reword the sentence in this file's module doc that says \
-                 Slint's clipboard is the patched winit backend until 1.19; and remove the \
-                 vendor/ paragraph from README.md's Licence section and the vendor/ mention \
-                 in packaging/cargo-sources.py",
-                slint[0].version
-            );
-        }
-    }
-
-    /// One `[[...]]` table of Cargo.lock, with the fields the lockfile test
-    /// reads.
-    struct LockTable<'a> {
-        kind: &'a str,
-        name: &'a str,
-        version: &'a str,
-        source: Option<&'a str>,
-    }
-
-    /// The `[[package]]` and `[[patch.unused]]` tables of a lockfile, read
-    /// line by line, which is all its format needs.
-    fn lock_tables(lock: &str) -> Vec<LockTable<'_>> {
-        let mut tables: Vec<LockTable<'_>> = Vec::new();
-        for line in lock.lines() {
-            if let Some(kind) = line.strip_prefix("[[").and_then(|l| l.strip_suffix("]]")) {
-                tables.push(LockTable {
-                    kind,
-                    name: "",
-                    version: "",
-                    source: None,
-                });
-                continue;
-            }
-            let (Some(table), Some((key, value))) = (tables.last_mut(), line.split_once(" = "))
-            else {
-                continue;
-            };
-            let value = value.trim_matches('"');
-            match key {
-                "name" => table.name = value,
-                "version" => table.version = value,
-                "source" => table.source = Some(value),
-                _ => {}
-            }
-        }
-        tables
     }
 }

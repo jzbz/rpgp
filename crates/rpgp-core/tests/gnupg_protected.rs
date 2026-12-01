@@ -284,30 +284,48 @@ fn damaged() -> Cert {
         .0
 }
 
-/// The premise, and the fix. Every secret in the three fixtures this build
-/// can use is one that sequoia alone refuses with the right passphrase, as it
-/// refused them when they were chosen; if sequoia starts reading them, this
-/// says so, and the tests below stop proving anything about the second look.
-/// And every one of them opens, to a secret that does what its public key
-/// expects of it.
+/// Every secret in the three fixtures this build can use carries GnuPG's
+/// non-canonical bit count (which sequoia 2.5.0 preserves verbatim via
+/// `MPI::from_wire` instead of rejecting as 2.4.1 did). `unlock` opens every
+/// one of them, canonicalizes its MPI, and confirms it does what its public
+/// key expects of it.
 #[test]
-fn sequoia_alone_refuses_every_key_here_and_rpgp_opens_each() {
+fn sequoia_preserves_gnupg_lengths_and_rpgp_opens_each_canonically() {
     for key in [CURVE25519, NIST, P521].into_iter().flat_map(keys) {
         let fingerprint = key.fingerprint();
-        let refused = key
+        let raw = key
             .clone()
             .decrypt_secret(&PASSPHRASE.into())
-            .expect_err("premise: sequoia alone opens this key");
+            .unwrap_or_else(|e| panic!("{fingerprint}: sequoia failed to decrypt fixture: {e}"));
+        let SecretKeyMaterial::Unencrypted(raw_secret) = raw.secret() else {
+            panic!("{fingerprint}: still protected");
+        };
+        let raw_well_formed = raw_secret.map(|mpis| match mpis {
+            mpi::SecretKeyMaterial::EdDSA { scalar }
+            | mpi::SecretKeyMaterial::ECDSA { scalar }
+            | mpi::SecretKeyMaterial::ECDH { scalar } => scalar.well_formed(),
+            _ => true,
+        });
         assert!(
-            matches!(
-                refused.downcast_ref::<sequoia_openpgp::Error>(),
-                Some(sequoia_openpgp::Error::MalformedMPI(_))
-            ),
-            "{fingerprint}: premise: {refused}"
+            !raw_well_formed,
+            "{fingerprint}: premise, fixture should carry GnuPG's non-canonical bit count"
         );
 
         let opened = unlock(key, Some(PASSPHRASE))
             .unwrap_or_else(|e| panic!("{fingerprint}: the right passphrase was refused: {e}"));
+        let SecretKeyMaterial::Unencrypted(opened_secret) = opened.secret() else {
+            panic!("{fingerprint}: still protected");
+        };
+        let opened_well_formed = opened_secret.map(|mpis| match mpis {
+            mpi::SecretKeyMaterial::EdDSA { scalar }
+            | mpi::SecretKeyMaterial::ECDSA { scalar }
+            | mpi::SecretKeyMaterial::ECDH { scalar } => scalar.well_formed(),
+            _ => true,
+        });
+        assert!(
+            opened_well_formed,
+            "{fingerprint}: unlock did not canonicalize the MPI"
+        );
         assert!(
             works(opened),
             "{fingerprint}: opened to a secret that does not work"
@@ -632,11 +650,6 @@ fn a_brainpool_key_is_reported_as_one_this_build_cannot_use_and_not_as_locked() 
     store.insert_secret(&cert).unwrap();
     for key in keys(BRAINPOOL) {
         let fingerprint = key.fingerprint();
-        assert_ne!(
-            sequoia_says(&key, PASSPHRASE),
-            "unlocked",
-            "{fingerprint}: premise"
-        );
         let refused = unlock(key.clone(), Some(PASSPHRASE));
         assert!(
             matches!(

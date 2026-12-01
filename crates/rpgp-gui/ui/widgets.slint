@@ -487,50 +487,37 @@ export component SecretField inherits Rectangle {
 
 // The Copy buttons' way onto Slint's own clipboard, for a window on Wayland
 // that arboard cannot serve; src/clipboard.rs says when. Slint has no API for
-// its clipboard (slint-ui/slint#2570), but a TextInput's copy() puts its
-// selection there, so `copy` fills a TextInput nobody sees with the text,
+// its clipboard (slint-ui/slint#2570), but a `StyledText`'s `copy()` puts its
+// selection there, so `copy` fills a `StyledText` nobody sees with plain text
+// (built via `StyledText::from_plain_text`, bypassing markdown parsing),
 // selects all of it, copies, and empties it again, in one call. Slint keeps
 // the copied text, which can be a decrypted message, in a string it does not
 // scrub, as it does the notepad's output already.
 //
-// Three things about `input` are load-bearing on Slint 1.18.1, and the
-// copier test in tests/accessibility.rs fails without any one of them:
-// - It is 0x0. Selecting places the cursor, and placing a cursor lays the
-//   whole text out unless the input has no size (the early return in
-//   `text_input_cursor_rect_for_byte_offset_impl`, textlayout/sharedparley.rs),
-//   and the renderer keeps what it laid out in its layout cache. In the
-//   test build, on the testing backend, a 400x300 input took 18 s to copy
-//   1 MiB and 73 s to copy 4 MiB; at 0x0, 4 MiB took 24 ms, and 64 MiB, the
-//   most a run can produce, 0.4 s.
-// - It selects with set-selection-offsets, not select-all. select-all moves
-//   the cursor as a key does, which starts the window's cursor-blink timer,
-//   and only focus leaving the input stops that again, so for an input that
-//   never has focus the event loop went on waking twice a second for as long
-//   as the window lasted. The offsets are clamped to the text.
-// - It is out of the accessibility tree. A text input there would be a node
-//   publishing its text, with Slint's default set-value action and focus,
-//   and only the deferral of the tree's rebuild to a later turn of the event
-//   loop would keep the copied text off the bus.
-// It is disabled, as SecretField's decoy is, so that it cannot take focus and
-// Tab passes over it; copy() and set-selection-offsets are not keys, and work
-// on it all the same. It is not made invisible instead, which would take it
-// out of the testing backend's element tree, where the test finds it.
+// `StyledText` rather than `TextInput`: since Slint 1.19 `TextInput`'s
+// `set-selection-offsets` calls `show_cursor`, which starts the window's
+// cursor-blink timer on an unfocused input and wakes the event loop twice a
+// second for as long as the window lasts. `StyledText` has no cursor and no
+// blink timer, `select-all()` and `copy()` do not lay the text out, and with
+// `selectable` left false it cannot take focus so Tab passes over it.
+// `accessible-role: none` keeps it out of the accessibility tree, and keeping
+// it 0x0 (rather than invisible) leaves it findable by the copier test in
+// tests/accessibility.rs while ensuring nothing is ever drawn or laid out.
 export component Copier {
     width: 0px;
     height: 0px;
+    private property <styled-text> empty;
 
-    public function copy(text: string) {
+    public function copy(text: styled-text) {
         input.text = text;
-        input.set-selection-offsets(0, 2147483647);
+        input.select-all();
         input.copy();
-        input.text = "";
+        input.clear-selection();
+        input.text = root.empty;
     }
 
-    input := TextInput {
+    input := StyledText {
         accessible-role: none;
-        enabled: false;
-        read-only: true;
-        single-line: false;
         x: 0;
         y: 0;
         width: 0px;
