@@ -54,6 +54,41 @@ pub(crate) fn redacted(password: &Option<Zeroizing<String>>) -> &'static str {
     }
 }
 
+/// The largest exponent of the Argon2 memory size, in KiB, that rpgp will
+/// allocate for a single key-derivation attempt (2^21 KiB = 2 GiB, matching
+/// RFC 9580 / RFC 9106's first recommended parameter set).
+pub(crate) const MAX_ARGON2_M: u8 = 21;
+
+/// Maximum Argon2 work per attempt in KiB-passes (`t * 2^m`, 2^21 = 2 GiB
+/// hashed once).
+pub(crate) const MAX_ARGON2_WORK: u64 = 1 << 21;
+
+/// Verify that `s2k`, if it is `S2K::Argon2`, stays within RFC 9580's 2 GiB /
+/// `2^21` KiB-passes ceiling and has non-zero `t` and `p`.
+pub(crate) fn check_argon2(s2k: &S2K) -> Result<()> {
+    let &S2K::Argon2 { t, p, m, .. } = s2k else {
+        return Ok(());
+    };
+    if t == 0 || p == 0 {
+        return Err(Error::invalid(
+            "this key's Argon2 password hashing has invalid parameters",
+        ));
+    }
+    if m > MAX_ARGON2_M {
+        return Err(Error::invalid(format!(
+            "this key's password hashing asks for 2^{m} KiB of memory, above the 2 GiB rpgp will allocate"
+        )));
+    }
+    let work = u64::from(t) * (1u64 << m);
+    if work > MAX_ARGON2_WORK {
+        let mib = (1u64 << m) / 1024;
+        return Err(Error::invalid(format!(
+            "this key's password hashing asks for {mib} MiB of memory hashed {t} times over, more work than rpgp will spend"
+        )));
+    }
+    Ok(())
+}
+
 /// Whether `secret` is key material this process could ever use, as opposed to
 /// a placeholder standing where key material is not.
 ///
@@ -169,6 +204,7 @@ pub fn unlock<R: KeyRole>(
         .filter(|p| !p.is_empty())
         .ok_or_else(|| Error::invalid("this key is passphrase-protected"))?
         .into();
+    check_argon2(encrypted.s2k())?;
     // What `Key::decrypt_secret` does, taken apart only so that its refusal
     // can be looked into before it is passed on.
     let secret = match encrypted.decrypt(&key, &password) {
@@ -1070,6 +1106,46 @@ mod tests {
                 refused.to_string(),
                 sequoia_says(&sealed, "hunter2"),
                 "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn unlock_refuses_argon2_secret_keys_past_memory_or_work_ceiling() {
+        let key: Key<SecretParts, SubordinateRole> =
+            Key4::generate_ecc(false, Curve::Cv25519).unwrap().into();
+        let make = |t: u8, p: u8, m: u8| {
+            let s2k = S2K::Argon2 {
+                salt: [0x22; 16],
+                t,
+                p,
+                m,
+            };
+            let enc = Encrypted::new(
+                s2k,
+                SymmetricAlgorithm::AES256,
+                Some(SecretKeyChecksum::SHA1),
+                vec![0xAA; 48].into_boxed_slice(),
+            );
+            key.clone().add_secret(enc.into()).0
+        };
+
+        for (label, t, p, m) in [
+            ("memory over 2 GiB (m=22)", 1, 4, 22),
+            ("huge memory exponent (m=64)", 1, 4, 64),
+            ("work over ceiling (t=2, m=21)", 2, 4, 21),
+            ("zero passes (t=0)", 0, 4, 16),
+            ("zero parallelism (p=0)", 1, 0, 16),
+        ] {
+            let capped = make(t, p, m);
+            let err = unlock(capped.clone(), Some(PASSWORD)).expect_err(label);
+            assert!(
+                matches!(err, Error::Invalid(_)),
+                "{label}: expected Error::Invalid, got {err:?}"
+            );
+            assert!(
+                matches!(try_unlock(capped, Some(PASSWORD)), Ok(None)),
+                "{label}: try_unlock must skip over-cap Argon2 keys without allocating"
             );
         }
     }

@@ -839,6 +839,10 @@ impl Argon2Budget {
             // it was before rather than charged a price that cannot be known.
             _ => return Ok(()),
         };
+        self.charge_s2k(s2k)
+    }
+
+    fn charge_s2k(&mut self, s2k: &S2K) -> anyhow::Result<()> {
         // `S2K` is `#[non_exhaustive]` too, so this matches the one variant
         // that needs a budget rather than listing the ones that do not.
         let &S2K::Argon2 { t, m, .. } = s2k else {
@@ -1033,7 +1037,16 @@ impl DecryptionHelper for Helper<'_> {
                 // the first that opens the key or finds it cannot be used.
                 let unlocked = std::iter::once(None)
                     .chain(self.passwords.iter().map(|p| Some(p.as_str())))
-                    .map(|p| crate::secret::try_unlock(ka.key().clone(), p))
+                    .map(|p| {
+                        if p.is_some()
+                            && let sequoia_openpgp::packet::key::SecretKeyMaterial::Encrypted(enc) =
+                                ka.key().secret()
+                            && self.argon2.charge_s2k(enc.s2k()).is_err()
+                        {
+                            return Ok(None);
+                        }
+                        crate::secret::try_unlock(ka.key().clone(), p)
+                    })
                     .find(|tried| !matches!(tried, Ok(None)))
                     .unwrap_or(Ok(None));
                 // Only a key a packet names is reported, locked or unusable.
