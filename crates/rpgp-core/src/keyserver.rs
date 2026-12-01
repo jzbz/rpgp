@@ -412,13 +412,19 @@ fn inward(addr: IpAddr) -> bool {
                 // 192.0.0.0/24, IETF protocol assignments, which is where a
                 // DS-Lite home router answers on 192.0.0.1.
                 || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+                // 198.18.0.0/15, RFC 2544 benchmarking (also used by fake-IP
+                // TUN proxies on desktops and LANs).
+                || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
+                // 224.0.0.0/4 multicast and 240.0.0.0/4 reserved / Class E.
+                || v4.is_multicast()
+                || octets[0] >= 240
         }
         IpAddr::V6(v6) => {
             // These first, and before any IPv4 unwrapping: to_ipv4() reads ::1
             // as the IPv4-compatible 0.0.0.1, which is neither loopback nor
             // private, so unwrapping first would wave the plain IPv6 loopback
             // through.
-            if v6.is_loopback() || v6.is_unspecified() {
+            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
                 return true;
             }
             // An IPv4-mapped or IPv4-compatible address *is* that IPv4
@@ -430,6 +436,13 @@ fn inward(addr: IpAddr) -> bool {
                 return inward(IpAddr::V4(v4));
             }
             let seg = v6.segments();
+            let v4_from = |hi: u16, lo: u16| {
+                Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8)
+            };
+            // SIIT IPv4-translated addresses, ::ffff:0:0/96 (RFC 2765).
+            if seg[0..6] == [0, 0, 0, 0, 0xffff, 0] {
+                return inward(IpAddr::V4(v4_from(seg[6], seg[7])));
+            }
             // Local-use NAT64, 64:ff9b:1::/48 (RFC 8215). A site's translator
             // maps this onto whatever IPv4 space that site chose, so the
             // address names something inside the site and the embedded bits
@@ -443,12 +456,7 @@ fn inward(addr: IpAddr) -> bool {
             // on an IPv6-only network DNS64 answers every public name from
             // here, and refusing it would break lookups outright.
             if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0] {
-                return inward(IpAddr::V4(Ipv4Addr::new(
-                    (seg[6] >> 8) as u8,
-                    seg[6] as u8,
-                    (seg[7] >> 8) as u8,
-                    seg[7] as u8,
-                )));
+                return inward(IpAddr::V4(v4_from(seg[6], seg[7])));
             }
             // 6to4, 2002::/16 (RFC 3056): the IPv4 address is the two segments
             // after the prefix. A host with a 6to4 tunnel of its own
@@ -456,25 +464,43 @@ fn inward(addr: IpAddr) -> bool {
             // packet to a relay, so a private one names this machine's own
             // network again.
             if seg[0] == 0x2002 {
-                return inward(IpAddr::V4(Ipv4Addr::new(
-                    (seg[1] >> 8) as u8,
-                    seg[1] as u8,
-                    (seg[2] >> 8) as u8,
-                    seg[2] as u8,
-                )));
+                return inward(IpAddr::V4(v4_from(seg[1], seg[2])));
             }
-            // Teredo, 2001:0::/32 (RFC 4380): the client's IPv4 address is the
-            // last 32 bits with every bit flipped. A Teredo client sends
-            // straight to a peer at that address once it has one, so the same
-            // reasoning as 6to4 applies to it.
+            // Teredo, 2001:0::/32 (RFC 4380): the server IPv4 sits in seg[2..4]
+            // and the inverted client IPv4 sits in seg[6..8]. Refuse if either
+            // is inward.
             if seg[0] == 0x2001 && seg[1] == 0x0000 {
+                let server = v4_from(seg[2], seg[3]);
                 let client = !(((seg[6] as u32) << 16) | seg[7] as u32);
-                return inward(IpAddr::V4(Ipv4Addr::from(client)));
+                return inward(IpAddr::V4(server)) || inward(IpAddr::V4(Ipv4Addr::from(client)));
             }
+            // ISATAP (RFC 5214): interface identifier `::0000:5efe:a.b.c.d` or
+            // `::0200:5efe:a.b.c.d` (U/L and G bits masked) embeds an IPv4
+            // address in the last 32 bits.
+            if (seg[4] & 0xfcff) == 0
+                && seg[5] == 0x5efe
+                && inward(IpAddr::V4(v4_from(seg[6], seg[7])))
+            {
+                return true;
+            }
+            // Non-global IANA special-purpose IPv6 blocks:
+            // - 100::/64 discard-only (RFC 6666)
+            // - 2001:2::/48 benchmarking (RFC 5180)
+            // - 2001:10::/28 ORCHID (RFC 4843) and 2001:20::/28 ORCHIDv2 (RFC 7343)
+            // - 2001:db8::/32 (RFC 3849) and 3fff::/20 (RFC 9637) documentation
+            let non_global_special = seg[0..4] == [0x0100, 0, 0, 0]
+                || seg[0..3] == [0x2001, 0x0002, 0]
+                || (seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0010)
+                || (seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0020)
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+                || (seg[0] == 0x3fff && seg[1] < 0x1000);
             // Unique-local (fc00::/7), link-local (fe80::/10) and site-local
             // (fec0::/10). The last is deprecated, but a host that still
             // honours it routes those addresses into the site.
-            v6.is_unique_local() || v6.is_unicast_link_local() || (seg[0] & 0xffc0) == 0xfec0
+            non_global_special
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || (seg[0] & 0xffc0) == 0xfec0
         }
     }
 }
@@ -2531,5 +2557,56 @@ mod tests {
             1,
             "a subkey handle the certificate signed for was filtered out"
         );
+    }
+
+    #[test]
+    fn inward_blocks_benchmarking_reserved_multicast_and_embedded_ipv6_ranges() {
+        for blocked in [
+            // IPv4 benchmarking (198.18.0.0/15), multicast, reserved
+            "198.18.0.1",
+            "198.19.255.254",
+            "224.0.0.1",
+            "239.255.255.250",
+            "240.0.0.1",
+            // IPv6 multicast
+            "ff02::1",
+            // SIIT ::ffff:0:0/96 wrapping inward IPv4
+            "::ffff:0:127.0.0.1",
+            "::ffff:0:10.0.0.1",
+            // Teredo with private server IPv4 (10.0.0.1) and public inverted client (1.1.1.1 -> fefe:fefe)
+            "2001:0:0a00:0001::fefe:fefe",
+            // ISATAP wrapping inward IPv4
+            "2001:4860::0:5efe:127.0.0.1",
+            "2001:4860::200:5efe:192.168.1.1",
+            // Non-global special IPv6 blocks
+            "100::1",
+            "2001:2::1",
+            "2001:10::1",
+            "2001:20::1",
+            "2001:db8::1",
+            "3fff::1",
+            "3fff:0fff::1",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(inward(ip), "{blocked} must be refused as inward");
+        }
+
+        for allowed in [
+            "1.1.1.1",
+            "198.17.255.254",
+            "198.20.0.1",
+            "2606:4700::1111",
+            "2001:4860:4860::8888",
+            "64:ff9b::1.1.1.1",
+            "::ffff:0:1.1.1.1",
+            "2001:4860::0:5efe:1.1.1.1",
+            "3fff:1000::1",
+        ] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(
+                !inward(ip),
+                "{allowed} is global unicast and must be allowed"
+            );
+        }
     }
 }
