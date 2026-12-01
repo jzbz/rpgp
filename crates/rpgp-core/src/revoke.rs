@@ -6,13 +6,15 @@
 //! certificate keeps it forever. Everything in this module is therefore
 //! deliberately explicit about which of the two things is being retracted.
 
+use std::collections::BTreeSet;
+use std::io::Read;
 use std::path::Path;
 use std::time::SystemTime;
 
 use sequoia_openpgp::cert::CertRevocationBuilder;
 use sequoia_openpgp::packet::Signature;
 use sequoia_openpgp::packet::signature::SignatureBuilder;
-use sequoia_openpgp::parse::{PacketParser, PacketParserResult, Parse};
+use sequoia_openpgp::parse::{PacketParserBuilder, PacketParserResult, Parse};
 use sequoia_openpgp::serialize::Serialize;
 use sequoia_openpgp::types::{
     ReasonForRevocation, RevocationStatus, RevocationType, SignatureType,
@@ -526,9 +528,17 @@ fn revocation_signatures(path: &Path) -> Result<Vec<Signature>> {
     // reached when that has already failed to find a single certificate in the
     // file.
     const MAX_REVOCATION: u64 = 1024 * 1024;
-    if let Ok(metadata) = std::fs::metadata(path)
-        && metadata.len() > MAX_REVOCATION
-    {
+    const MAX_REVOCATION_SIGNATURES: usize = 256;
+    // Read on the open file handle up to MAX_REVOCATION + 1 bytes instead of
+    // checking fs::metadata before opening, preventing metadata-vs-open TOCTOU
+    // and unbounded reads from a FIFO.
+    let file = std::fs::File::open(path)
+        .map_err(|e| Error::io(format!("reading {}", path.display()), e))?;
+    let mut raw = Vec::new();
+    file.take(MAX_REVOCATION + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| Error::io(format!("reading {}", path.display()), e))?;
+    if raw.len() as u64 > MAX_REVOCATION {
         return Err(Error::invalid(format!(
             "{} is too large to be a revocation certificate",
             path.display()
@@ -542,20 +552,38 @@ fn revocation_signatures(path: &Path) -> Result<Vec<Signature>> {
     // the first block cannot yield makes the file no OpenPGP file, as it did;
     // past that block, whatever will not parse is taken for the end, the way
     // the armor reader passes over text after a block's footer.
+    //
+    // `max_recursion_depth(0)` refuses to descend into container packets such
+    // as CompressedData, so a ZLIB bomb inside a small file cannot expand into
+    // unbounded memory.
     let not_openpgp = || Error::invalid(format!("{} is not an OpenPGP file", path.display()));
     let mut signatures = Vec::new();
     let mut first_block = true;
-    let mut parsed = PacketParser::from_file(path).map_err(|_| not_openpgp())?;
+    let mut parsed = PacketParserBuilder::from_bytes(&raw)
+        .and_then(|b| b.max_recursion_depth(0).build())
+        .map_err(|_| not_openpgp())?;
     loop {
         match parsed {
             PacketParserResult::Some(parser) => match parser.next() {
                 Ok((packet, next)) => {
+                    if matches!(packet, Packet::CompressedData(_)) {
+                        return Err(Error::invalid(format!(
+                            "{} contains compressed data and cannot be read as a revocation certificate",
+                            path.display()
+                        )));
+                    }
                     // Only a revocation of a whole key can revoke a
                     // certificate; a file of other signatures, a detached
                     // signature say, is not a revocation certificate at all.
                     if let Packet::Signature(signature) = packet
                         && signature.typ() == SignatureType::KeyRevocation
                     {
+                        if signatures.len() >= MAX_REVOCATION_SIGNATURES {
+                            return Err(Error::invalid(format!(
+                                "{} contains too many revocation signatures",
+                                path.display()
+                            )));
+                        }
                         signatures.push(signature);
                     }
                     parsed = next;
@@ -565,7 +593,9 @@ fn revocation_signatures(path: &Path) -> Result<Vec<Signature>> {
             },
             PacketParserResult::EOF(eof) => {
                 first_block = false;
-                match PacketParser::from_buffered_reader(eof.into_reader()) {
+                match PacketParserBuilder::from_buffered_reader(eof.into_reader())
+                    .and_then(|b| b.max_recursion_depth(0).build())
+                {
                     Ok(next @ PacketParserResult::Some(_)) => parsed = next,
                     _ => break,
                 }
@@ -591,10 +621,14 @@ fn revocation_signatures(path: &Path) -> Result<Vec<Signature>> {
 /// decides.
 fn target_of(store: &Store, signature: &Signature) -> Result<Cert> {
     let mut last = None;
+    let mut tried = BTreeSet::new();
     for handle in signature.get_issuers() {
         let Ok(cert) = store.lookup(&handle.to_string()) else {
             continue;
         };
+        if !tried.insert(cert.fingerprint()) {
+            continue;
+        }
         if revokes(&cert, signature) {
             return Ok(cert);
         }
@@ -3034,6 +3068,67 @@ mod tests {
         assert_eq!(
             revocation_reason(&store.lookup(&fp).unwrap()),
             Some((Reason::Retired, "rotating key".into()))
+        );
+    }
+
+    #[test]
+    fn compressed_and_oversized_signature_count_revocation_files_are_refused() {
+        use sequoia_openpgp::serialize::stream::{Compressor, Message};
+        use sequoia_openpgp::types::CompressionAlgorithm;
+
+        let (dir, store) = scratch();
+        let alice = generate(&KeyGenRequest::new("Alice <alice@example.org>"))
+            .unwrap()
+            .cert;
+        store.insert_secret(&alice).unwrap();
+        let mut signer = alice
+            .primary_key()
+            .key()
+            .clone()
+            .parts_into_secret()
+            .unwrap()
+            .into_keypair()
+            .unwrap();
+        let rev_sig = CertRevocationBuilder::new()
+            .set_reason_for_revocation(ReasonForRevocation::KeyRetired, b"retired")
+            .unwrap()
+            .build(&mut signer, &alice, None)
+            .unwrap();
+        let mut raw_sig = Vec::new();
+        Packet::from(rev_sig).serialize(&mut raw_sig).unwrap();
+
+        // 1. A revocation wrapped in CompressedData must be rejected without decompressing.
+        let mut compressed = Vec::new();
+        {
+            let msg = Message::new(&mut compressed);
+            let mut comp = Compressor::new(msg)
+                .algo(CompressionAlgorithm::Zlib)
+                .build()
+                .unwrap();
+            std::io::Write::write_all(&mut comp, &raw_sig).unwrap();
+            comp.finalize().unwrap();
+        }
+        let comp_path = dir.path().join("compressed.rev");
+        std::fs::write(&comp_path, &compressed).unwrap();
+        let err = read_revocation_file(&store, &comp_path)
+            .expect_err("compressed revocation file must be refused");
+        assert!(
+            matches!(err, Error::Invalid(_)),
+            "expected Error::Invalid, got {err:?}"
+        );
+
+        // 2. More than 256 KeyRevocation packets in one file must be refused.
+        let mut many = Vec::with_capacity(raw_sig.len() * 257);
+        for _ in 0..257 {
+            many.extend_from_slice(&raw_sig);
+        }
+        let many_path = dir.path().join("many.rev");
+        std::fs::write(&many_path, &many).unwrap();
+        let err = read_revocation_file(&store, &many_path)
+            .expect_err("file with >256 revocation signatures must be refused");
+        assert!(
+            matches!(err, Error::Invalid(_)),
+            "expected Error::Invalid, got {err:?}"
         );
     }
 }
