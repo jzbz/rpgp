@@ -3983,6 +3983,23 @@ fn report_in_notepad(ui: &AppWindow, message: String) {
     ui.set_status(message.into());
 }
 
+/// Whether `text` is a cleartext-signed OpenPGP message rather than an armored
+/// `PGP MESSAGE` whose comments or surrounding text happen to mention the
+/// cleartext header.
+///
+/// Inside a real cleartext-signed message, any body line starting with `-` is
+/// dash-escaped (`- -----BEGIN ...`), so an unescaped `-----BEGIN PGP MESSAGE-----`
+/// line never appears in one.
+fn is_cleartext_signed_message(text: &str) -> bool {
+    text.lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("-----BEGIN PGP ") && line.ends_with("-----"))
+        .is_some_and(|line| line == "-----BEGIN PGP SIGNED MESSAGE-----")
+        && !text
+            .lines()
+            .any(|line| line.trim() == "-----BEGIN PGP MESSAGE-----")
+}
+
 /// The blocking half of the notepad.
 fn run_notepad(
     state: &Shared,
@@ -4095,8 +4112,11 @@ fn run_notepad(
             // signed one expands to whatever the sender chose.
             //
             // Cleartext-signed text carries its own content, so it is verified
-            // rather than decrypted.
-            if text.contains("-----BEGIN PGP SIGNED MESSAGE-----") {
+            // rather than decrypted. Detect it from actual OpenPGP armor header
+            // lines rather than a substring search so a `Comment:` header or
+            // trailing/leading marker on a `PGP MESSAGE` cannot bypass
+            // `decrypt_to_memory`'s unencrypted warning or break decryption.
+            if is_cleartext_signed_message(text) {
                 let (verified, result) = ops::verify_inline(&store, text.as_bytes())
                     .map_err(|e| format!("Verification failed: {e}"))?;
                 let (summary, tone) = signature_verdict(&lock(state).all, &result);
@@ -11439,6 +11459,88 @@ mod tests {
         assert!(
             lock(&state).se_filter.is_empty(),
             "filter_recipients must not mutate se_filter while busy"
+        );
+    }
+
+    #[test]
+    fn notepad_does_not_route_pgp_message_with_cleartext_comment_to_verify_inline() {
+        i_slint_backend_testing::init_no_event_loop();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("certs.d"), dir.path().join("secrets")).unwrap();
+        let alice = generated("Alice <alice@example.org>").cert;
+        store.insert_secret(&alice).unwrap();
+
+        let state = state_for(store);
+        let _ui = window_for(&state);
+        {
+            let mut guard = lock(&state);
+            guard.se_signers = vec![OwnKey {
+                fingerprint: alice.fingerprint().to_hex(),
+                label: "Alice <alice@example.org>".to_string(),
+                key_id: alice.keyid().to_hex(),
+            }];
+            guard.se_recipients = vec![Recipient {
+                fingerprint: alice.fingerprint().to_hex(),
+                label: "Alice".to_string(),
+                sublabel: "alice@example.org".to_string(),
+                key_id: alice.keyid().to_hex(),
+                initials: "A".to_string(),
+                tint: 0,
+                selected: true,
+            }];
+        }
+
+        // 1. An encrypted PGP MESSAGE carrying `-----BEGIN PGP SIGNED MESSAGE-----`
+        // in a Comment: header must still decrypt cleanly.
+        let (encrypted, _, _, _) =
+            run_notepad(&state, 2, "top secret", 0, "", "").expect("encrypt+sign succeeds");
+        let spoofed_encrypted = encrypted.replacen(
+            "-----BEGIN PGP MESSAGE-----\n",
+            "-----BEGIN PGP MESSAGE-----\nComment: -----BEGIN PGP SIGNED MESSAGE-----\n",
+            1,
+        );
+        let (plain, summary, tone, _) = run_notepad(&state, 3, &spoofed_encrypted, 0, "", "")
+            .expect("encrypted message with cleartext marker in Comment must still decrypt");
+        assert_eq!(plain, "top secret");
+        assert!(summary.starts_with("Decrypted."), "got: {summary}");
+        assert_eq!(tone, 1);
+
+        // 2. Preamble or trailing `-----BEGIN PGP SIGNED MESSAGE-----` around a
+        // `-----BEGIN PGP MESSAGE-----` must not route to verify_inline.
+        let with_trailing = format!("{encrypted}\n-----BEGIN PGP SIGNED MESSAGE-----\n");
+        assert!(
+            !is_cleartext_signed_message(&spoofed_encrypted),
+            "Comment: header marker must not be classified as cleartext-signed"
+        );
+        assert!(
+            !is_cleartext_signed_message(&with_trailing),
+            "trailing marker must not be classified as cleartext-signed"
+        );
+        let with_preamble = format!("-----BEGIN PGP SIGNED MESSAGE-----\n\n{encrypted}");
+        assert!(
+            !is_cleartext_signed_message(&with_preamble),
+            "preamble marker above a PGP MESSAGE must not be classified as cleartext-signed"
+        );
+
+        // 3. A genuine cleartext-signed message — even one whose body mentions
+        // `-----BEGIN PGP MESSAGE-----` (which is dash-escaped) — still verifies
+        // with tone 1.
+        let (cleartext, _, _, _) = run_notepad(
+            &state,
+            0,
+            "hello\n-----BEGIN PGP MESSAGE-----\nworld",
+            0,
+            "",
+            "",
+        )
+        .expect("cleartext sign succeeds");
+        assert!(is_cleartext_signed_message(&cleartext));
+        let (verified, summary, tone, _) = run_notepad(&state, 3, &cleartext, 0, "", "")
+            .expect("cleartext-signed message verifies");
+        assert_eq!(verified.trim(), "hello\n-----BEGIN PGP MESSAGE-----\nworld");
+        assert_eq!(
+            tone, 1,
+            "genuine cleartext signature gets tone 1: {summary}"
         );
     }
 }
