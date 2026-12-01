@@ -14,57 +14,63 @@ export global Theme {
     out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
 
     // Surfaces, back to front.
-    out property <brush> bg: dark ? #131519 : #f5f6f9;
-    out property <brush> surface: dark ? #1a1d23 : #ffffff;
-    out property <brush> surface-sunken: dark ? #16181d : #eef0f4;
-    out property <brush> hover: dark ? #ffffff0d : #0000000a;
-    out property <brush> pressed: dark ? #ffffff1a : #00000014;
-    out property <brush> selected: dark ? #6f8dff24 : #3457dc14;
-    out property <brush> border: dark ? #272b33 : #e4e7ee;
-    out property <brush> border-strong: dark ? #363c47 : #ccd2de;
-    out property <brush> scrim: dark ? #000000b8 : #1b1f2799;
+    out property <brush> bg: dark ? #0c0e11 : #f2f2ef;
+    out property <brush> surface: dark ? #161920 : #ffffff;
+    out property <brush> surface-alt: dark ? #1c2029 : #f7f7f5;
+    out property <brush> surface-sunken: dark ? #101217 : #eaeae6;
+    out property <brush> hover: dark ? #ffffff0c : #14161a0a;
+    out property <brush> pressed: dark ? #ffffff18 : #14161a14;
+    out property <brush> selected: dark ? #7a96ff20 : #2f54d414;
+    out property <brush> border: dark ? #232730 : #e2e2dc;
+    out property <brush> border-strong: dark ? #333946 : #cacac2;
+    out property <brush> scrim: dark ? #05070ac7 : #1214188a;
 
     // Ink.
-    out property <brush> text: dark ? #e8eaef : #161a21;
+    out property <brush> text: dark ? #f0f1f4 : #15171b;
     // The faintest ink for anything that has to be read: at least 4.7:1 on
     // every surface above, with a selected or hovered row or the warn-soft
     // banner laid over it, in either theme. WCAG asks 4.5:1 of text this
     // small, and the tests hold the theme to it.
-    out property <brush> text-dim: dark ? #99a1b0 : #5c6470;
+    out property <brush> text-dim: dark ? #9ea5b3 : #585e69;
     // Under 4.5:1 on every surface, 2.4 to 3.8:1, so only for what the eye
     // may pass over: a placeholder, a count, a section heading, the text of
     // something a pill beside it says is revoked, and glyphs. Explanations
     // and details belong in text-dim. This used to carry them as well, the
     // limits of the SHA-1 opt-in among them, at under 3:1 in the light theme.
-    out property <brush> text-faint: dark ? #6b7385 : #8b93a0;
+    out property <brush> text-faint: dark ? #6a7180 : #858b96;
 
     // Accent.
-    out property <brush> accent: dark ? #6f8dff : #3457dc;
-    out property <brush> accent-hover: dark ? #86a0ff : #2a48c0;
+    out property <brush> accent: dark ? #7a96ff : #2f54d4;
+    out property <brush> accent-hover: dark ? #92aaff : #2445b8;
     // The label on a filled button, and the tick or selected text on an accent
     // fill. White on the light theme's deep fills. The dark theme's fills are
     // light, and white came to 2.4 to 3.0:1 on them, the red of Delete key the
     // least; the dark background's own colour comes to 6.0 to 8.8:1.
-    out property <brush> accent-ink: dark ? #131519 : #ffffff;
-    out property <brush> accent-soft: dark ? #6f8dff26 : #3457dc14;
+    out property <brush> accent-ink: dark ? #0c0e11 : #ffffff;
+    out property <brush> accent-soft: dark ? #7a96ff24 : #2f54d416;
+    out property <brush> accent-border: dark ? #7a96ff44 : #2f54d438;
 
     // Status. Each has a soft companion for pill backgrounds.
-    out property <brush> ok: dark ? #4ed6a1 : #0f7a58;
-    out property <brush> ok-soft: dark ? #4ed6a11f : #0f7a5814;
-    out property <brush> warn: dark ? #f0b264 : #9a5c08;
-    out property <brush> warn-soft: dark ? #f0b2641f : #9a5c0814;
-    out property <brush> danger: dark ? #ff8098 : #c22a46;
+    out property <brush> ok: dark ? #4ade9c : #0d7a55;
+    out property <brush> ok-soft: dark ? #4ade9c1c : #0d7a5516;
+    out property <brush> ok-border: dark ? #4ade9c40 : #0d7a5538;
+    out property <brush> warn: dark ? #f2b866 : #945605;
+    out property <brush> warn-soft: dark ? #f2b8661f : #94560516;
+    out property <brush> warn-border: dark ? #f2b86644 : #94560538;
+    out property <brush> danger: dark ? #ff7b93 : #bf2642;
     // A danger button under the pointer: the step from `danger` that
     // accent-hover takes from `accent`, so that a destructive button is still
     // red while it is being pressed.
-    out property <brush> danger-hover: dark ? #ff94a8 : #a5243c;
-    out property <brush> danger-soft: dark ? #ff80981f : #c22a4614;
+    out property <brush> danger-hover: dark ? #ff92a6 : #a31f37;
+    out property <brush> danger-soft: dark ? #ff7b931c : #bf264214;
+    out property <brush> danger-soft-hover: dark ? #ff7b932e : #bf264224;
+    out property <brush> danger-border: dark ? #ff7b9344 : #bf264238;
 
     // Monogram tints, indexed by a hash of the fingerprint so a certificate
     // keeps the same colour between sessions.
     out property <[color]> monograms: dark
-        ? [#6f8dff, #4ed6a1, #f0b264, #ff8098, #b088f9, #56c2d6]
-        : [#3457dc, #0f7a58, #9a5c08, #c22a46, #7c4dd0, #0d6d80];
+        ? [#7a96ff, #4ade9c, #f2b866, #ff7b93, #b38ef9, #59c7db]
+        : [#2f54d4, #0d7a55, #945605, #bf2642, #7748cc, #0c6c7d];
 
     // Spacing scale. Everything in the app is a multiple of 4.
     out property <length> s1: 4px;

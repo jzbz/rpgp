@@ -3765,6 +3765,7 @@ fn text_and_the_labels_on_filled_buttons_reach_four_and_a_half_to_one_in_both_th
         for (name, base) in [
             ("bg", probe.get_bg().color()),
             ("surface", probe.get_surface().color()),
+            ("surface-alt", probe.get_surface_alt().color()),
             ("surface-sunken", probe.get_surface_sunken().color()),
         ] {
             surfaces.push((name.to_string(), base));

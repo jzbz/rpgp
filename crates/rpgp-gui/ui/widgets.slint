@@ -22,10 +22,18 @@ export component Pill inherits Rectangle {
         : root.tone == Tone.danger ? Theme.danger-soft
         : root.tone == Tone.accent ? Theme.accent-soft
         : Theme.hover;
+    property <brush> edge:
+        root.tone == Tone.ok ? Theme.ok-border
+        : root.tone == Tone.warn ? Theme.warn-border
+        : root.tone == Tone.danger ? Theme.danger-border
+        : root.tone == Tone.accent ? Theme.accent-border
+        : Theme.border;
 
     height: 20px;
     background: root.wash;
     border-radius: 10px;
+    border-width: 1px;
+    border-color: root.edge;
     horizontal-stretch: 0;
 
     HorizontalLayout {
@@ -52,7 +60,7 @@ export component Pill inherits Rectangle {
     }
 }
 
-export enum Variant { primary, secondary, ghost, danger }
+export enum Variant { primary, secondary, ghost, danger, danger-subtle }
 
 export component Btn inherits Rectangle {
     in property <string> text;
@@ -99,6 +107,7 @@ export component Btn inherits Rectangle {
     }
 
     property <bool> filled: root.variant == Variant.primary || root.variant == Variant.danger;
+    property <bool> danger-tint: root.variant == Variant.danger-subtle;
     property <brush> fill-base: root.variant == Variant.danger ? Theme.danger : Theme.accent;
     // By variant, as the resting fill is. Every filled button used to take
     // accent-hover, so Delete key, Revoke key and Publish permanently turned
@@ -107,7 +116,7 @@ export component Btn inherits Rectangle {
     property <brush> fill-hover: root.variant == Variant.danger ? Theme.danger-hover : Theme.accent-hover;
     property <brush> ink:
         root.filled ? Theme.accent-ink
-        : root.variant == Variant.danger ? Theme.danger
+        : (root.variant == Variant.danger || root.danger-tint) ? Theme.danger
         : Theme.text;
 
     height: 32px;
@@ -121,13 +130,18 @@ export component Btn inherits Rectangle {
     border-radius: Theme.r-sm;
     opacity: root.enabled ? 1.0 : 0.4;
 
-    background: !root.enabled ? (root.filled ? root.fill-base : transparent)
+    background: !root.enabled
+            ? (root.filled ? root.fill-base : root.danger-tint ? Theme.danger-soft : root.variant == Variant.secondary ? Theme.surface-alt : transparent)
         : root.filled
             ? (touch.pressed || touch.has-hover ? root.fill-hover : root.fill-base)
-            : (touch.pressed ? Theme.pressed : (touch.has-hover ? Theme.hover : transparent));
+        : root.danger-tint
+            ? (touch.pressed || touch.has-hover ? Theme.danger-soft-hover : Theme.danger-soft)
+        : root.variant == Variant.secondary
+            ? (touch.pressed ? Theme.pressed : (touch.has-hover ? Theme.hover : Theme.surface-alt))
+        : (touch.pressed ? Theme.pressed : (touch.has-hover ? Theme.hover : transparent));
 
-    border-width: root.variant == Variant.secondary ? 1px : 0px;
-    border-color: Theme.border-strong;
+    border-width: (root.variant == Variant.secondary || root.danger-tint) ? 1px : 0px;
+    border-color: root.danger-tint ? Theme.danger-border : Theme.border-strong;
 
     animate background { duration: Theme.fast; }
 
@@ -901,6 +915,8 @@ export component Monogram inherits Rectangle {
     height: root.size;
     border-radius: root.size / 2;
     background: root.tint.transparentize(0.85);
+    border-width: 1px;
+    border-color: root.tint.transparentize(0.72);
     horizontal-stretch: 0;
 
     Text {
@@ -1080,6 +1096,130 @@ export component FieldRow inherits Rectangle {
     }
 }
 
+// Dedicated fingerprint well for the details pane: groups the fingerprint
+// cleanly in Source Code Pro with a clear click-anywhere and keyboard-reachable
+// copy affordance.
+export component FingerprintCard inherits Rectangle {
+    in property <string> label: "FINGERPRINT";
+    in property <string> value;
+    in property <bool> enabled: true;
+    callback copy();
+
+    property <bool> copied: false;
+
+    function copy-now() {
+        if (!root.enabled) {
+            return;
+        }
+        root.copy();
+        root.copied = true;
+        settle.running = true;
+    }
+
+    min-height: body.min-height;
+    preferred-height: body.preferred-height;
+    background: Theme.surface-sunken;
+    border-radius: Theme.r-md;
+    border-width: 1px;
+    border-color: touch.has-hover && root.enabled ? Theme.border-strong : Theme.border;
+    animate border-color { duration: Theme.fast; }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: self.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => { root.copy-now(); }
+
+        settle := Timer {
+            interval: 1600ms;
+            running: false;
+            triggered => {
+                root.copied = false;
+                self.running = false;
+            }
+        }
+
+        body := VerticalLayout {
+            padding: Theme.s3;
+            spacing: 6px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: Theme.s2;
+
+                SectionLabel {
+                    text: root.label;
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    accessible-role: button;
+                    accessible-label: "Copy Fingerprint";
+                    accessible-description: root.value;
+                    accessible-enabled: root.enabled;
+                    accessible-action-default => { root.copy-now(); }
+                    width: copy-row.preferred-width;
+                    height: 16px;
+
+                    copy-row := HorizontalLayout {
+                        spacing: 4px;
+                        alignment: center;
+
+                        Icon {
+                            glyph: root.copied ? Icons.check : Icons.file;
+                            tint: root.copied ? Theme.ok : Theme.text-dim;
+                            width: 12px;
+                            height: 12px;
+                            y: (parent.height - self.height) / 2;
+                        }
+
+                        Text {
+                            text: root.copied ? "Copied" : "Copy";
+                            color: root.copied ? Theme.ok : Theme.text-dim;
+                            font-size: Theme.t-xs;
+                            font-weight: Theme.w-medium;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    key := FocusScope {
+                        width: 0px;
+                        focus-on-tab-navigation: root.enabled;
+                        focus-on-click: root.enabled;
+                        key-pressed(event) => {
+                            if (!root.enabled) {
+                                return reject;
+                            }
+                            if (event.text == " " || event.text == "\n") {
+                                root.copy-now();
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    }
+
+                    if key.has-focus: Rectangle {
+                        x: -3px;
+                        y: -2px;
+                        width: parent.width + 6px;
+                        height: parent.height + 4px;
+                        border-width: 2px;
+                        border-color: Theme.accent;
+                        border-radius: Theme.r-sm;
+                    }
+                }
+            }
+
+            Text {
+                text: root.value;
+                color: Theme.text;
+                font-size: Theme.t-sm;
+                font-family: "Source Code Pro";
+                wrap: word-wrap;
+            }
+        }
+    }
+}
+
 // The note left with a revocation, as a quotation of whoever signed it.
 //
 // Anyone holding a key can revoke it, a thief as well as its owner, and write
@@ -1113,6 +1253,8 @@ export component RevocationBanner inherits Rectangle {
 
     background: Theme.danger-soft;
     border-radius: Theme.r-md;
+    border-width: 1px;
+    border-color: Theme.danger-border;
 
     HorizontalLayout {
         padding: Theme.s3;
@@ -1184,7 +1326,10 @@ component RailItem inherits Rectangle {
     height: 34px;
     border-radius: Theme.r-sm;
     background: root.active ? Theme.selected : (touch.has-hover ? Theme.hover : transparent);
+    border-width: 1px;
+    border-color: root.active ? Theme.accent-border : transparent;
     animate background { duration: Theme.fast; }
+    animate border-color { duration: Theme.fast; }
 
     HorizontalLayout {
         padding-left: Theme.s2;
@@ -1207,11 +1352,27 @@ component RailItem inherits Rectangle {
             overflow: elide;
         }
 
-        Text {
-            text: "\{root.count}";
-            color: Theme.text-faint;
-            font-size: Theme.t-sm;
-            vertical-alignment: center;
+        Rectangle {
+            height: 18px;
+            min-width: 20px;
+            border-radius: 9px;
+            background: root.active ? Theme.accent-soft : Theme.hover;
+            y: (parent.height - self.height) / 2;
+
+            HorizontalLayout {
+                padding-left: 6px;
+                padding-right: 6px;
+                alignment: center;
+
+                Text {
+                    text: "\{root.count}";
+                    color: root.active ? Theme.accent : Theme.text-faint;
+                    font-size: Theme.t-xs;
+                    font-family: "Source Code Pro";
+                    font-weight: Theme.w-medium;
+                    vertical-alignment: center;
+                }
+            }
         }
     }
 
@@ -1330,95 +1491,140 @@ component CertListRow inherits Rectangle {
     }
 
     height: 62px;
-    background: root.selected ? Theme.selected : (touch.has-hover ? Theme.hover : transparent);
-    animate background { duration: Theme.fast; }
+    background: transparent;
 
-    // Accent spine on the selected row.
-    Rectangle {
-        x: 0;
-        width: 3px;
-        height: parent.height;
-        background: root.selected ? Theme.accent : transparent;
-    }
+    // Inset rounded card so rows breathe inside the framed list panel.
+    card := Rectangle {
+        x: 6px;
+        y: 2px;
+        width: parent.width - 12px;
+        height: parent.height - 4px;
+        border-radius: 8px;
+        background: root.selected ? Theme.selected : (touch.has-hover ? Theme.hover : transparent);
+        border-width: 1px;
+        border-color: root.selected ? Theme.accent-border : transparent;
+        animate background { duration: Theme.fast; }
+        animate border-color { duration: Theme.fast; }
 
-    HorizontalLayout {
-        padding-left: Theme.s4;
-        padding-right: Theme.s4;
-        spacing: Theme.s3;
-
-        Monogram {
-            initials: root.cert.initials;
-            tint: Theme.monograms[root.cert.tint-index];
-            size: 38px;
-            y: (parent.height - self.height) / 2;
+        // Accent pill spine inside the selected row.
+        Rectangle {
+            x: 3px;
+            y: 12px;
+            width: 3px;
+            height: parent.height - 24px;
+            border-radius: 2px;
+            background: root.selected ? Theme.accent : transparent;
         }
 
-        VerticalLayout {
-            alignment: center;
-            spacing: 2px;
-            horizontal-stretch: 1;
+        HorizontalLayout {
+            padding-left: Theme.s3 + 2px;
+            padding-right: Theme.s3;
+            spacing: Theme.s3;
 
-            Text {
-                text: root.cert.name == "" ? root.cert.primary-user-id : root.cert.name;
-                color: Theme.text;
-                font-size: Theme.t-lg;
-                font-weight: Theme.w-medium;
-                overflow: elide;
+            Monogram {
+                initials: root.cert.initials;
+                tint: Theme.monograms[root.cert.tint-index];
+                size: 38px;
+                y: (parent.height - self.height) / 2;
             }
 
-            Text {
-                text: root.cert.email == "" ? root.cert.key-id : root.cert.email;
-                color: Theme.text-dim;
-                font-size: Theme.t-sm;
-                overflow: elide;
-            }
-        }
+            VerticalLayout {
+                alignment: center;
+                spacing: 2px;
+                horizontal-stretch: 1;
 
-        VerticalLayout {
-            alignment: center;
-            spacing: 4px;
-            horizontal-stretch: 0;
-
-            HorizontalLayout {
-                spacing: 6px;
-                alignment: end;
-
-                // Only shown once there is something to say. An "unverified"
-                // badge on every stranger in the list would be noise, and the
-                // details pane spells it out anyway.
-                if root.cert.authentication != "unverified": Pill {
-                    text: root.cert.authentication;
-                    tone: root.cert.authentication == "verified" ? Tone.ok : Tone.warn;
-                    glyph: Icons.certify;
+                Text {
+                    text: root.cert.name == "" ? root.cert.primary-user-id : root.cert.name;
+                    color: Theme.text;
+                    font-size: Theme.t-lg;
+                    font-weight: Theme.w-medium;
+                    overflow: elide;
                 }
 
-                if root.cert.card-serial != "": Pill {
-                    text: "smartcard";
-                    tone: Tone.accent;
-                    glyph: Icons.key;
-                }
-
-                if root.cert.has-secret && root.cert.card-serial == "": Pill {
-                    text: "secret key";
-                    tone: Tone.accent;
-                    glyph: Icons.key;
-                }
-
-                Pill {
-                    text: root.cert.validity;
-                    tone: root.cert.validity == "valid" ? Tone.ok
-                        : root.cert.validity == "expired" ? Tone.warn
-                        : Tone.danger;
+                Text {
+                    text: root.cert.email == "" ? root.cert.key-id : root.cert.email;
+                    color: Theme.text-dim;
+                    font-size: Theme.t-sm;
+                    overflow: elide;
                 }
             }
 
-            Text {
-                text: root.cert.expires == ""
-                    ? root.cert.capabilities + " · never expires"
-                    : root.cert.capabilities + " · until " + root.cert.expires;
-                color: Theme.text-dim;
-                font-size: Theme.t-xs;
-                horizontal-alignment: right;
+            VerticalLayout {
+                alignment: center;
+                spacing: 4px;
+                horizontal-stretch: 0;
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: end;
+
+                    // Reserve bright pills for notable states (warnings, ownership,
+                    // authentication) so healthy rows do not compete with expired
+                    // or revoked ones.
+                    if root.cert.validity != "valid": Pill {
+                        text: root.cert.validity;
+                        tone: root.cert.validity == "expired" ? Tone.warn : Tone.danger;
+                    }
+
+                    if root.cert.sha1-accepted: Pill {
+                        text: "SHA-1";
+                        tone: Tone.warn;
+                        glyph: Icons.shield;
+                    }
+
+                    if root.cert.card-serial != "": Pill {
+                        text: "smartcard";
+                        tone: Tone.accent;
+                        glyph: Icons.key;
+                    }
+
+                    if root.cert.has-secret && root.cert.card-serial == "" && root.cert.validity == "valid": Pill {
+                        text: "secret key";
+                        tone: Tone.accent;
+                        glyph: Icons.key;
+                    }
+
+                    // Only shown once there is something to say. An "unverified"
+                    // badge on every stranger in the list would be noise, and the
+                    // details pane spells it out anyway.
+                    if root.cert.authentication != "unverified": Pill {
+                        text: root.cert.authentication;
+                        tone: root.cert.authentication == "verified" ? Tone.ok : Tone.warn;
+                        glyph: Icons.certify;
+                    }
+
+                    if root.cert.validity == "valid" && !root.cert.sha1-accepted && root.cert.authentication == "unverified": HorizontalLayout {
+                        spacing: 5px;
+                        alignment: center;
+                        height: 20px;
+
+                        Rectangle {
+                            width: 6px;
+                            height: 6px;
+                            border-radius: 3px;
+                            background: Theme.ok;
+                            y: (parent.height - self.height) / 2;
+                        }
+
+                        Text {
+                            text: "valid";
+                            color: Theme.text-dim;
+                            font-size: Theme.t-xs;
+                            font-weight: Theme.w-medium;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                Text {
+                    text: root.cert.expires == ""
+                        ? root.cert.capabilities + " · never expires"
+                        : root.cert.capabilities + " · until " + root.cert.expires;
+                    color: Theme.text-dim;
+                    font-size: Theme.t-xs;
+                    font-family: "Source Code Pro";
+                    horizontal-alignment: right;
+                }
             }
         }
     }
@@ -1432,13 +1638,13 @@ component CertListRow inherits Rectangle {
     // Inside the row rather than around it, since the list clips what is
     // drawn past its edges.
     if root.focused: ring := Rectangle {
-        x: 2px;
+        x: 6px;
         y: 2px;
-        width: root.width - 4px;
+        width: root.width - 12px;
         height: root.height - 4px;
         border-width: 2px;
         border-color: Theme.accent;
-        border-radius: Theme.r-sm;
+        border-radius: 8px;
     }
 }
 
@@ -1930,7 +2136,7 @@ export component DialogShell inherits Rectangle {
             border-width: 1px;
             border-color: Theme.border-strong;
             drop-shadow-blur: 48px;
-            drop-shadow-color: #00000059;
+            drop-shadow-color: Theme.dark ? #00000099 : #0f172a2e;
             drop-shadow-offset-y: 16px;
 
             // Clicks inside the card must not reach the scrim behind it.

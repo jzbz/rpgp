@@ -1,8 +1,9 @@
 import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme, Icons, Icon } from "theme.slint";
 import {
-    Btn, CertList, Check, Copier, Divider, Field, FieldRow, Monogram, Pill, RevocationBanner,
-    RevokeOffer, ScopeTabs, SectionLabel, Select, StatusBar, Tone, TrustRootCheck, Variant,
+    Btn, CertList, Check, Copier, Divider, Field, FieldRow, FingerprintCard, Monogram, Pill,
+    RevocationBanner, RevokeOffer, ScopeTabs, SectionLabel, Select, StatusBar, Tone,
+    TrustRootCheck, Variant,
 } from "widgets.slint";
 import { CertRow, CertificationRow, LookupRow, PendingRevocationRow, RecipientRow, SignatureRow, SubkeyRow, UserIdDetailRow, UserIdRow } from "types.slint";
 import { AboutDialog, CertifyDialog, DecryptVerifyDialog, DetailsDialog, ImportRevocationDialog, KeygenDialog, LifecycleDialog, LookupDialog, NotepadDialog, DeleteDialog, RevokeDialog, SignEncryptDialog } from "dialogs.slint";
@@ -55,8 +56,8 @@ export component AppWindow inherits Window {
     // measurements that move with the font, and erring high costs a few labels
     // early where erring low restores the overlap this exists to prevent.
     property <bool> toolbar-compact: false;
-    init => { root.toolbar-compact = root.width < 1070px; }
-    changed width => { root.toolbar-compact = root.width < 1070px; }
+    init => { root.toolbar-compact = root.width < 1080px; }
+    changed width => { root.toolbar-compact = root.width < 1080px; }
 
     preferred-width: 1180px;
     preferred-height: 760px;
@@ -314,7 +315,7 @@ export component AppWindow inherits Window {
 
         // ---------------------------------------------------------------- rail
         Rectangle {
-            width: 208px;
+            width: 216px;
             background: Theme.surface-sunken;
             horizontal-stretch: 0;
 
@@ -330,10 +331,10 @@ export component AppWindow inherits Window {
                 spacing: Theme.s2;
 
                 HorizontalLayout {
-                    padding-left: Theme.s2;
+                    padding-left: Theme.s1;
                     padding-top: Theme.s2;
                     padding-bottom: Theme.s3;
-                    spacing: Theme.s2;
+                    spacing: Theme.s2 + 2px;
 
                     // Centred by a wrapper rather than by setting `y`. Inside
                     // a layout, `parent.height` is the row *including* its
@@ -343,13 +344,22 @@ export component AppWindow inherits Window {
                     // content box the layout hands out.
                     VerticalLayout {
                         alignment: center;
-                        Icon {
-                            glyph: Icons.shield;
-                            tint: Theme.accent;
-                            // Tracks the wordmark's size: a small shield
-                            // beside a display face reads as an afterthought.
-                            width: 32px;
-                            height: 32px;
+                        Rectangle {
+                            width: 38px;
+                            height: 38px;
+                            border-radius: Theme.r-md;
+                            background: Theme.accent-soft;
+                            border-width: 1px;
+                            border-color: Theme.accent-border;
+
+                            Icon {
+                                glyph: Icons.shield;
+                                tint: Theme.accent;
+                                width: 22px;
+                                height: 22px;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                            }
                         }
                     }
 
@@ -367,6 +377,13 @@ export component AppWindow inherits Window {
                         font-weight: Theme.w-bold;
                         vertical-alignment: center;
                     }
+                }
+
+                VerticalLayout {
+                    padding-left: Theme.s2;
+                    padding-right: Theme.s2;
+                    padding-bottom: 2px;
+                    SectionLabel { text: "KEYRING"; }
                 }
 
                 ScopeTabs {
@@ -438,19 +455,12 @@ export component AppWindow inherits Window {
             // three secondary actions drop to their glyphs before anything is
             // forced to overlap.
             toolbar := Rectangle {
-                height: 58px;
+                height: 56px;
                 background: Theme.bg;
 
-                Rectangle {
-                    y: parent.height - 1px;
-                    height: 1px;
-                    width: parent.width;
-                    background: Theme.border;
-                }
-
                 HorizontalLayout {
-                    padding-left: Theme.s4;
-                    padding-right: Theme.s4;
+                    padding-left: 10px;
+                    padding-right: 10px;
                     spacing: Theme.s2;
 
                     Field {
@@ -525,12 +535,19 @@ export component AppWindow inherits Window {
             }
 
             HorizontalLayout {
-                spacing: 0px;
+                padding-left: 10px;
+                padding-right: 10px;
+                padding-bottom: 10px;
+                spacing: 10px;
 
-                // List
+                // List panel, framed as an inset vault surface over `Theme.bg`.
                 Rectangle {
                     horizontal-stretch: 1;
-                    background: Theme.bg;
+                    background: Theme.surface;
+                    border-radius: Theme.r-md;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    clip: true;
 
                     if root.certs.length == 0: VerticalLayout {
                         alignment: center;
@@ -562,28 +579,29 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    if root.certs.length > 0: CertList {
-                        certs: root.certs;
-                        enabled: root.live;
-                        current-row <=> root.current-row;
-                        row-selected(index) => { root.row-selected(index); }
+                    if root.certs.length > 0: VerticalLayout {
+                        padding-top: Theme.s1;
+                        padding-bottom: Theme.s1;
+
+                        CertList {
+                            certs: root.certs;
+                            enabled: root.live;
+                            current-row <=> root.current-row;
+                            row-selected(index) => { root.row-selected(index); }
+                        }
                     }
                 }
 
                 // Details. Always present, even with nothing selected: letting
-                // it appear and disappear would reflow the list by 336px on
-                // every click.
+                // it appear and disappear would reflow the list on every click.
                 Rectangle {
-                    width: 336px;
+                    width: 348px;
                     background: Theme.surface;
+                    border-radius: Theme.r-md;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    clip: true;
                     horizontal-stretch: 0;
-
-                    Rectangle {
-                        x: 0;
-                        width: 1px;
-                        height: parent.height;
-                        background: Theme.border;
-                    }
 
                     if !root.has-selection: VerticalLayout {
                         alignment: center;
@@ -613,7 +631,7 @@ export component AppWindow inherits Window {
                     if root.has-selection: ScrollView {
                     VerticalLayout {
                         width: parent.visible-width;
-                        padding: Theme.s5;
+                        padding: Theme.s4 + 4px;
                         spacing: Theme.s4;
                         alignment: start;
 
@@ -623,7 +641,7 @@ export component AppWindow inherits Window {
                             Monogram {
                                 initials: root.detail.initials;
                                 tint: Theme.monograms[root.detail.tint-index];
-                                size: 48px;
+                                size: 46px;
                             }
 
                             VerticalLayout {
@@ -659,6 +677,11 @@ export component AppWindow inherits Window {
                                     : root.detail.validity == "expired" ? Tone.warn
                                     : Tone.danger;
                             }
+                            if root.detail.authentication != "unverified": Pill {
+                                text: root.detail.authentication;
+                                tone: root.detail.authentication == "verified" ? Tone.ok : Tone.warn;
+                                glyph: Icons.certify;
+                            }
                             // An opted-in certificate summarises as "valid",
                             // because under its own policy it is. Saying only
                             // that would hide the asterisk the user themselves
@@ -684,6 +707,30 @@ export component AppWindow inherits Window {
                             }
                         }
 
+                        // Quick actions right beneath the header so the two
+                        // most common operations are always reachable without
+                        // scrolling past metadata and certifications.
+                        HorizontalLayout {
+                            spacing: Theme.s2;
+
+                            Btn {
+                                text: "Encrypt to…";
+                                glyph: Icons.lock;
+                                variant: Variant.primary;
+                                horizontal-stretch: 1;
+                                enabled: root.live;
+                                clicked => { root.open-sign-encrypt(); }
+                            }
+                            Btn {
+                                text: "Export…";
+                                glyph: Icons.arrow-out;
+                                variant: Variant.secondary;
+                                horizontal-stretch: 1;
+                                enabled: root.live;
+                                clicked => { root.export-selected(); }
+                            }
+                        }
+
                         if root.detail.revocation != "": RevocationBanner {
                             reason: root.detail.revocation;
                             note: root.detail.revocation-note;
@@ -697,6 +744,8 @@ export component AppWindow inherits Window {
                         if root.detail.sha1-blocked || root.detail.sha1-accepted: Rectangle {
                             background: Theme.warn-soft;
                             border-radius: Theme.r-md;
+                            border-width: 1px;
+                            border-color: Theme.warn-border;
                             // Only spells out the height Slint gives a
                             // rectangle from the layout inside it, as it gives
                             // RevocationBanner above, which binds none: on
@@ -747,62 +796,153 @@ export component AppWindow inherits Window {
                             }
                         }
 
-                        Divider { }
-
-                        SectionLabel { text: "CERTIFICATE"; }
-
+                        // Dedicated fingerprint well + compact grouped
+                        // 2-column metadata card.
                         VerticalLayout {
-                            spacing: Theme.s3;
+                            spacing: Theme.s2 + 2px;
 
                             // Copying starts no operation, so only a dialog
                             // over them turns these off.
-                            FieldRow {
-                                label: "Fingerprint";
+                            FingerprintCard {
                                 value: root.detail.fingerprint-pretty;
-                                mono: true;
-                                copyable: true;
                                 enabled: !root.dialog-open;
                                 copy => { root.copy-value(root.detail.fingerprint); }
                             }
-                            FieldRow {
-                                label: "Key ID";
-                                value: root.detail.key-id;
-                                mono: true;
-                                copyable: true;
-                                enabled: !root.dialog-open;
-                                copy => { root.copy-value(self.value); }
-                            }
-                            if root.detail.card-serial != "": FieldRow {
-                                label: "Smartcard";
-                                value: root.detail.card-serial;
-                                mono: true;
-                                copyable: true;
-                                enabled: !root.dialog-open;
-                                copy => { root.copy-value(self.value); }
-                            }
-                            FieldRow {
-                                label: "Algorithm";
-                                value: root.detail.algorithm;
-                                mono: true;
-                            }
-                            FieldRow { label: "Created"; value: root.detail.created; mono: true; }
-                            FieldRow {
-                                label: "Expires";
-                                value: root.detail.expires == "" ? "never" : root.detail.expires;
-                                mono: true;
-                            }
-                            FieldRow {
-                                label: "Usage";
-                                value: root.detail.capabilities;
-                                mono: true;
-                            }
-                            FieldRow {
-                                label: "User IDs";
-                                value: root.detail.user-ids;
-                                mono: true;
-                                copyable: true;
-                                enabled: !root.dialog-open;
-                                copy => { root.copy-value(self.value); }
+
+                            Rectangle {
+                                background: Theme.surface-alt;
+                                border-radius: Theme.r-md;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                clip: true;
+
+                                VerticalLayout {
+                                    spacing: 0px;
+
+                                    HorizontalLayout {
+                                        spacing: 0px;
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            padding: 10px;
+                                            spacing: 3px;
+                                            Text {
+                                                text: "Algorithm";
+                                                color: Theme.text-dim;
+                                                font-size: Theme.t-xs;
+                                            }
+                                            Text {
+                                                text: root.detail.algorithm;
+                                                color: Theme.text;
+                                                font-size: Theme.t-sm;
+                                                font-family: "Source Code Pro";
+                                                overflow: elide;
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            width: 1px;
+                                            background: Theme.border;
+                                        }
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            padding: 10px;
+                                            spacing: 3px;
+                                            Text {
+                                                text: "Usage";
+                                                color: Theme.text-dim;
+                                                font-size: Theme.t-xs;
+                                            }
+                                            Text {
+                                                text: root.detail.capabilities;
+                                                color: Theme.text;
+                                                font-size: Theme.t-sm;
+                                                font-family: "Source Code Pro";
+                                                overflow: elide;
+                                            }
+                                        }
+                                    }
+
+                                    Divider { }
+
+                                    HorizontalLayout {
+                                        spacing: 0px;
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            padding: 10px;
+                                            spacing: 3px;
+                                            Text {
+                                                text: "Created";
+                                                color: Theme.text-dim;
+                                                font-size: Theme.t-xs;
+                                            }
+                                            Text {
+                                                text: root.detail.created;
+                                                color: Theme.text;
+                                                font-size: Theme.t-sm;
+                                                font-family: "Source Code Pro";
+                                                overflow: elide;
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            width: 1px;
+                                            background: Theme.border;
+                                        }
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            padding: 10px;
+                                            spacing: 3px;
+                                            Text {
+                                                text: "Expires";
+                                                color: Theme.text-dim;
+                                                font-size: Theme.t-xs;
+                                            }
+                                            Text {
+                                                text: root.detail.expires == "" ? "never" : root.detail.expires;
+                                                color: Theme.text;
+                                                font-size: Theme.t-sm;
+                                                font-family: "Source Code Pro";
+                                                overflow: elide;
+                                            }
+                                        }
+                                    }
+
+                                    Divider { }
+
+                                    VerticalLayout {
+                                        padding: 10px;
+                                        spacing: Theme.s2;
+
+                                        FieldRow {
+                                            label: "Key ID";
+                                            value: root.detail.key-id;
+                                            mono: true;
+                                            copyable: true;
+                                            enabled: !root.dialog-open;
+                                            copy => { root.copy-value(self.value); }
+                                        }
+                                        if root.detail.card-serial != "": FieldRow {
+                                            label: "Smartcard";
+                                            value: root.detail.card-serial;
+                                            mono: true;
+                                            copyable: true;
+                                            enabled: !root.dialog-open;
+                                            copy => { root.copy-value(self.value); }
+                                        }
+                                        FieldRow {
+                                            label: "User IDs";
+                                            value: root.detail.user-ids;
+                                            mono: true;
+                                            copyable: true;
+                                            enabled: !root.dialog-open;
+                                            copy => { root.copy-value(self.value); }
+                                        }
+                                    }
+                                }
                             }
                         }
 
@@ -873,82 +1013,88 @@ export component AppWindow inherits Window {
                         VerticalLayout {
                             spacing: Theme.s2;
 
-                            Btn {
-                                text: "Certify identity…";
-                                glyph: Icons.certify;
-                                variant: Variant.primary;
-                                wide: true;
-                                enabled: root.live && root.can-certify && !root.detail.has-secret;
-                                clicked => { root.open-certify(); }
+                            // Contextual management actions grouped in a quiet
+                            // card; irrelevant actions for the selected key
+                            // kind are omitted instead of stacked disabled.
+                            Rectangle {
+                                background: Theme.surface-alt;
+                                border-radius: Theme.r-md;
+                                border-width: 1px;
+                                border-color: Theme.border;
+
+                                VerticalLayout {
+                                    padding: Theme.s1;
+                                    spacing: 2px;
+
+                                    if !root.detail.has-secret: Btn {
+                                        text: "Certify identity…";
+                                        glyph: Icons.certify;
+                                        variant: Variant.ghost;
+                                        wide: true;
+                                        enabled: root.live && root.can-certify;
+                                        clicked => { root.open-certify(); }
+                                    }
+
+                                    if root.can-withdraw: Btn {
+                                        text: "Withdraw my certification…";
+                                        glyph: Icons.revoke;
+                                        variant: Variant.ghost;
+                                        wide: true;
+                                        enabled: root.live;
+                                        clicked => { root.open-withdraw(); }
+                                    }
+
+                                    if root.detail.has-secret: Btn {
+                                        text: "Publish to keyserver…";
+                                        glyph: Icons.arrow-out;
+                                        variant: Variant.ghost;
+                                        wide: true;
+                                        enabled: root.live;
+                                        clicked => { root.open-publish(); }
+                                    }
+
+                                    if root.has-revocation-cert: Btn {
+                                        text: "Save revocation certificate…";
+                                        glyph: Icons.arrow-out;
+                                        variant: Variant.ghost;
+                                        wide: true;
+                                        enabled: root.live;
+                                        clicked => { root.save-revocation-cert(); }
+                                    }
+
+                                    Btn {
+                                        text: "All details…";
+                                        glyph: Icons.file;
+                                        variant: Variant.ghost;
+                                        wide: true;
+                                        enabled: root.live;
+                                        clicked => { root.open-details(); }
+                                    }
+                                }
                             }
 
-                            if root.can-withdraw: Btn {
-                                text: "Withdraw my certification…";
-                                glyph: Icons.revoke;
-                                variant: Variant.ghost;
-                                wide: true;
-                                enabled: root.live;
-                                clicked => { root.open-withdraw(); }
-                            }
+                            // Destructive actions use subtle danger tint here;
+                            // solid red fill is reserved for the final
+                            // confirmation button inside the dialog.
+                            HorizontalLayout {
+                                spacing: Theme.s2;
 
-                            Btn {
-                                text: "Publish to keyserver…";
-                                glyph: Icons.arrow-out;
-                                variant: Variant.ghost;
-                                wide: true;
-                                enabled: root.live && root.detail.has-secret;
-                                clicked => { root.open-publish(); }
-                            }
-
-                            if root.has-revocation-cert: Btn {
-                                text: "Save revocation certificate…";
-                                glyph: Icons.arrow-out;
-                                variant: Variant.ghost;
-                                wide: true;
-                                enabled: root.live;
-                                clicked => { root.save-revocation-cert(); }
-                            }
-
-                            if RevokeOffer.shown(root.detail): Btn {
-                                text: RevokeOffer.label(root.detail);
-                                glyph: Icons.revoke;
-                                variant: Variant.danger;
-                                wide: true;
-                                enabled: root.live;
-                                clicked => { root.open-revoke(); }
-                            }
+                                if RevokeOffer.shown(root.detail): Btn {
+                                    text: RevokeOffer.label(root.detail);
+                                    glyph: Icons.revoke;
+                                    variant: Variant.danger-subtle;
+                                    horizontal-stretch: 1;
+                                    enabled: root.live;
+                                    clicked => { root.open-revoke(); }
+                                }
 
                                 Btn {
                                     text: "Delete…";
                                     glyph: Icons.trash;
-                                    variant: Variant.danger;
-                                    wide: true;
+                                    variant: Variant.danger-subtle;
+                                    horizontal-stretch: 1;
                                     enabled: root.live;
                                     clicked => { root.open-delete(); }
-                                }
-
-                                Btn {
-                                    text: "All details…";
-                                    glyph: Icons.file;
-                                    variant: Variant.ghost;
-                                    wide: true;
-                                    enabled: root.live;
-                                    clicked => { root.open-details(); }
-                                }
-
-                            HorizontalLayout {
-                                spacing: Theme.s2;
-                                Btn {
-                                    text: "Export…";
-                                    glyph: Icons.arrow-out;
-                                    enabled: root.live;
-                                    clicked => { root.export-selected(); }
-                                }
-                                Btn {
-                                    text: "Encrypt to…";
-                                    glyph: Icons.lock;
-                                    enabled: root.live;
-                                    clicked => { root.open-sign-encrypt(); }
                                 }
                             }
                         }
