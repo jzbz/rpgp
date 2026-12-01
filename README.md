@@ -1,7 +1,5 @@
 # rPGP
 
-[![CI](https://github.com/jzbz/rpgp/actions/workflows/ci.yml/badge.svg)](https://github.com/jzbz/rpgp/actions/workflows/ci.yml)
-
 An OpenPGP certificate manager for Linux, macOS and Windows, in the spirit of
 KDE's Kleopatra: a window that lists your certificates and lets you generate,
 import, export, sign, encrypt, decrypt and verify without touching a command
