@@ -30,7 +30,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use sequoia_gpg_agent::{Context, Error, gnupg};
+use sequoia_gpg_agent::{Error, gnupg};
 
 /// The kinds of system whose GnuPG differs in where gpgconf is, and in how a
 /// path is written.
@@ -139,6 +139,57 @@ fn locate(
         .chain(installed(platform, var))
         .map(|dir| dir.join(platform.gpgconf()))
         .find(|candidate| runnable(candidate))
+}
+
+/// Locate `cygpath.exe` by explicit absolute path for a Cygwin/MSYS2 build on
+/// Windows: first beside the already-resolved `gpgconf.exe`, then in absolute
+/// entries of `path`. Relative `PATH` entries and the executable's own
+/// directory are never searched.
+fn locate_cygpath(
+    platform: Platform,
+    gpgconf_dir: Option<&Path>,
+    path: impl IntoIterator<Item = PathBuf>,
+    runnable: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    gpgconf_dir
+        .filter(|dir| platform.absolute(dir))
+        .map(Path::to_path_buf)
+        .into_iter()
+        .chain(path.into_iter().filter(|dir| platform.absolute(dir)))
+        .map(|dir| dir.join("cygpath.exe"))
+        .find(|candidate| runnable(candidate))
+}
+
+/// Translate a Cygwin/MSYS2 POSIX path to a Windows path using an explicit
+/// absolute `cygpath.exe` binary.
+fn translate_cygpath(cygpath: &Path, unix_path: &Path) -> Result<PathBuf, Error> {
+    let mut command = Command::new(cygpath);
+    command.arg("--windows").arg(unix_path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = command
+        .output()
+        .map_err(|e| gnupg::Error::GPGConf(format!("running {}: {e}", cygpath.display())))?;
+    if !output.status.success() {
+        return Err(
+            gnupg::Error::GPGConf(String::from_utf8_lossy(&output.stderr).into_owned()).into(),
+        );
+    }
+    let translated = String::from_utf8(output.stdout).map_err(|e| e.utf8_error())?;
+    let trimmed = translated.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return Err(gnupg::Error::GPGConf(format!(
+            "{} returned an empty path for {}",
+            cygpath.display(),
+            unix_path.display()
+        ))
+        .into());
+    }
+    Ok(PathBuf::from(trimmed))
 }
 
 /// Whether `file` is a program that can be run: a file, and on Unix one some
@@ -341,8 +392,6 @@ enum Starter {
     Gpgconf(Gpgconf),
     /// None is started; see [`Route::Never`].
     Never(PathBuf),
-    /// See [`Route::Cygpath`].
-    Sequoia(Context),
 }
 
 impl Found {
@@ -357,15 +406,15 @@ impl Found {
                 home.display()
             )
             .into()),
-            Starter::Sequoia(ctx) => ctx.start("gpg-agent"),
         }
     }
 }
 
 /// Find the agent of the GnuPG home `homedir`, or of GnuPG's default where
 /// that is `None`, through the gpgconf [`locate`] chooses. This runs gpgconf
-/// once, and for a Cygwin build on Windows twice more, as sequoia-gpg-agent
-/// does.
+/// once, and for a Cygwin/MSYS2 build on Windows translates the reported paths
+/// via an explicit absolute `cygpath.exe` (never invoking bare `gpgconf` or
+/// `cygpath`).
 pub(super) fn find(homedir: Option<PathBuf>) -> Result<Found, Error> {
     let path = std::env::var_os("PATH");
     let program = locate(
@@ -388,14 +437,28 @@ pub(super) fn find(homedir: Option<PathBuf>) -> Result<Found, Error> {
             starter: Starter::Never(home),
         },
         Route::Cygpath => {
-            let ctx = match gpgconf.homedir {
-                None => Context::new()?,
-                Some(dir) => Context::with_homedir(dir)?,
+            let cygpath = locate_cygpath(
+                Platform::OURS,
+                gpgconf.program.parent(),
+                path.iter().flat_map(std::env::split_paths),
+                &runnable,
+            )
+            .ok_or_else(|| {
+                gnupg::Error::GPGConf(
+                    "cygpath.exe not found beside gpgconf.exe or on absolute PATH".into(),
+                )
+            })?;
+            let socket = translate_cygpath(&cygpath, &dirs.agent_socket)?;
+            let homedir = dirs
+                .homedir
+                .as_deref()
+                .map(|home| translate_cygpath(&cygpath, home))
+                .transpose()?;
+            let starter = match homedir {
+                Some(home) if !home.exists() => Starter::Never(home),
+                _ => Starter::Gpgconf(gpgconf),
             };
-            Found {
-                socket: ctx.socket("agent")?.to_path_buf(),
-                starter: Starter::Sequoia(ctx),
-            }
+            Found { socket, starter }
         }
     })
 }
@@ -747,5 +810,40 @@ mod tests {
             route(Platform::Windows, &windows, &hidden),
             Route::Never(PathBuf::from(r"C:\Users\Alice\AppData\Roaming\gnupg"))
         );
+    }
+
+    #[test]
+    fn cygpath_is_found_beside_gpgconf_or_on_absolute_path_never_relative() {
+        let sibling = PathBuf::from(r"C:\msys64\usr\bin").join("cygpath.exe");
+        let on_path = PathBuf::from(r"C:\cygwin64\bin").join("cygpath.exe");
+        let relative = PathBuf::from(".").join("cygpath.exe");
+
+        // Prefers the sibling of the resolved gpgconf.exe.
+        let found = locate_cygpath(
+            Platform::Windows,
+            Some(Path::new(r"C:\msys64\usr\bin")),
+            entries(&[".", r"C:\cygwin64\bin"]),
+            &|c| c == sibling || c == on_path || c == relative,
+        );
+        assert_eq!(found, Some(sibling));
+
+        // Falls back to an absolute PATH entry when no sibling exists, skipping
+        // relative PATH entries like `.`.
+        let found = locate_cygpath(
+            Platform::Windows,
+            Some(Path::new(r"C:\msys64\usr\bin")),
+            entries(&[".", "bin", r"C:\cygwin64\bin"]),
+            &|c| c == on_path || c == relative,
+        );
+        assert_eq!(found, Some(on_path));
+
+        // Never returns a relative PATH candidate.
+        let found = locate_cygpath(
+            Platform::Windows,
+            Some(Path::new("relative-dir")),
+            entries(&[".", "bin"]),
+            &|_| true,
+        );
+        assert_eq!(found, None);
     }
 }
