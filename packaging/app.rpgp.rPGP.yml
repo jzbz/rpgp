@@ -113,7 +113,7 @@ modules:
     sources:
       - type: git
         url: https://github.com/jzbz/rpgp.git
-        tag: v0.1.5
+        tag: v0.1.6
         # Pinned alongside the tag so a tag that is later moved cannot change
         # what Flathub builds. Both have to be updated together on a release.
         commit: 80c831dba944329ca1120ba487eb3eb8c9d6fea7
