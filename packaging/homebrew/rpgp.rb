@@ -20,8 +20,7 @@ cask "rpgp" do
   version "0.1.6"
   sha256 "0000000000000000000000000000000000000000000000000000000000000000"
 
-  url "https://github.com/jzbz/rpgp/releases/download/v#{version}/rpgp-v#{version}-macos-universal.zip",
-      verified: "github.com/jzbz/rpgp/"
+  url "https://github.com/jzbz/rpgp/releases/download/v#{version}/rpgp-v#{version}-macos-universal.zip"
   name "rPGP"
   desc "Manage OpenPGP certificates and keys"
   homepage "https://rpgp.app/"
@@ -31,7 +30,7 @@ cask "rpgp" do
     strategy :github_latest
   end
 
-  depends_on macos: :big_sur
+  depends_on :macos
 
   app "rPGP.app"
 
@@ -45,9 +44,7 @@ cask "rpgp" do
   # ~/Library/Application Support/rpgp/  holds secret keys and revocation
   # certificates. Removing it is a decision for the person, not for a package
   # manager flag.
-  zap trash: [
-    "~/Library/Saved Application State/app.rpgp.rPGP.savedState",
-  ]
+  zap trash: "~/Library/Saved Application State/app.rpgp.rPGP.savedState"
 
   caveats <<~EOS
     Your keys live in ~/Library/Application Support/rpgp/ and the certificate
