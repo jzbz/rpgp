@@ -124,6 +124,16 @@
   </content_rating>
 
   <releases>
+    <release version="0.1.7" date="2026-12-07">
+      <description>
+        <p>Updates crate dependencies and adds Linux release tarballs and a Nix flake.</p>
+        <ul>
+          <li>Updated Rust dependencies, including sequoia-openpgp 2.5.1, sequoia-cert-store 0.7.7, rusqlite 0.43.0, and rustls 0.23.48.</li>
+          <li>Added x86_64 and aarch64 Linux release tarballs alongside the Flatpak bundles for extra-data Flatpak repositories.</li>
+          <li>Added a Nix flake for reproducible Linux builds.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.6" date="2026-12-01">
       <description>
         <p>A refreshed interface in both dark and light themes, broad security

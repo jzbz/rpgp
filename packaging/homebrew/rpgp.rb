@@ -1,5 +1,5 @@
 cask "rpgp" do
-  version "0.1.6"
+  version "0.1.7"
   sha256 "0000000000000000000000000000000000000000000000000000000000000000"
 
   url "https://github.com/jzbz/rpgp/releases/download/v#{version}/rpgp-v#{version}-macos-universal.zip"
