@@ -21,11 +21,14 @@
 # repos/actions/<name>/git/ref/tags/<tag>`, following an annotated tag through
 # git/tags/) and changing the SHA and the comment together.
 #
-# What is deliberately NOT published here is a bare Linux binary. One built on
-# a current distribution needs a glibc newer than Debian, Ubuntu LTS or Fedora
-# ship, and links fontconfig, freetype, sqlite3, png, brotli, bz2 and expat
-# from the host besides — so it runs almost nowhere except the machine that
-# built it. The Flatpak carries its own runtime and is the portable artifact.
+# What is deliberately NOT published here is a bare host Linux binary. One
+# built on a current distribution needs a glibc newer than Debian, Ubuntu LTS
+# or Fedora ship, and links fontconfig, freetype, sqlite3, png, brotli, bz2 and
+# expat from the host besides — so it runs almost nowhere except the machine
+# that built it. The Flatpak carries its own runtime and is the portable
+# artifact; the Linux tarball packs that same /app tree built against
+# org.freedesktop.Platform so extra-data Flatpak repositories (such as
+# FlatPark) can unpack it into the runtime without duplicating the build.
 name: Release
 
 on:
@@ -299,10 +302,32 @@ jobs:
           sha256sum "$NAME"
           ls -lh "$NAME"
 
+      # The same /app tree packed as a tarball for extra-data Flatpak
+      # repositories (such as FlatPark), which unpack an upstream archive into
+      # org.freedesktop.Platform at install time rather than accepting a
+      # .flatpak bundle. Built from the Flatpak staging tree, so it targets
+      # the same runtime ABI at no extra compile cost.
+      - name: Archive
+        run: |
+          set -euo pipefail
+          ROOT="rpgp-${TAG}-linux-${{ matrix.arch }}"
+          STAGE=$(mktemp -d)
+          trap 'rm -rf "$STAGE"' EXIT
+          mkdir -p "$STAGE/$ROOT"
+          cp -a build/files/. "$STAGE/$ROOT/"
+          rm -rf "$STAGE/$ROOT/lib/debug" "$STAGE/$ROOT/manifest.json" "$STAGE/$ROOT/share/app-info"
+          rmdir --ignore-fail-on-non-empty "$STAGE/$ROOT/lib" 2>/dev/null || true
+          tar --sort=name --owner=0 --group=0 --numeric-owner \
+            -C "$STAGE" -czf "${ROOT}.tar.gz" "$ROOT"
+          sha256sum "${ROOT}.tar.gz"
+          ls -lh "${ROOT}.tar.gz"
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: flatpak-${{ matrix.arch }}
-          path: '*.flatpak'
+          path: |
+            rpgp-${{ env.TAG }}-${{ matrix.arch }}.flatpak
+            rpgp-${{ env.TAG }}-linux-${{ matrix.arch }}.tar.gz
 
   # Wired into `release` below, which needs this job and uploads its .exe
   # files: Windows has shipped since v0.1.2 and the winget manifests point at
