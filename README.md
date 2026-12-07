@@ -101,19 +101,24 @@ the variable says.
 
 ## Installing
 
-A [release](https://github.com/jzbz/rpgp/releases) carries a Flatpak bundle for
-`x86_64` and `aarch64`, a universal `.app` for macOS, and for Windows one
-self-contained `.exe` and a per-user installer around that same `.exe`. The
-macOS bundle is signed with a Developer ID and notarised by Apple, so it opens
-on first launch rather than having to be talked past Gatekeeper; neither Windows
-file is signed, so SmartScreen warns the first time one downloaded in a browser
-is run, and then lets you through.
+On Linux, rPGP is on [FlatPark](https://flatpark.org/apps/app.rpgp.rPGP) for
+`x86_64` and `aarch64` (add the remote once, then install), and each
+[release](https://github.com/jzbz/rpgp/releases) also carries standalone
+`.flatpak` bundles. Releases also carry a universal `.app` for macOS, and for
+Windows one self-contained `.exe` and a per-user installer around that same
+`.exe`. The macOS bundle is signed with a Developer ID and notarised by Apple,
+so it opens on first launch rather than having to be talked past Gatekeeper;
+neither Windows file is signed, so SmartScreen warns the first time one
+downloaded in a browser is run, and then lets you through.
 
 ```bash
-brew install --cask jzbz/tap/rpgp                  # macOS, from the tap
-flatpak install ./rpgp-*.flatpak                   # Linux, from the bundle
-winget install jzbz.rPGP                           # Windows
+flatpak remote-add flatpark https://dl.flatpark.org/flatpark.flatpakrepo  # Linux, add FlatPark once
+flatpak install flatpark app.rpgp.rPGP                                    # Linux, from FlatPark
+brew install --cask jzbz/tap/rpgp                                         # macOS, from the tap
+winget install jzbz.rPGP                                                  # Windows
 ```
+
+Or install a downloaded bundle directly with `flatpak install ./rpgp-*.flatpak`.
 
 The cask lives in `github.com/jzbz/homebrew-tap`, a tap of this project's own;
 `packaging/homebrew/README.md` says why that rather than homebrew-cask. Whatever
