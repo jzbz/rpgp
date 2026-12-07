@@ -13,19 +13,19 @@
 # was the bare exe as InstallerType portable, which winget will not upgrade to
 # an installer; those installs move by uninstalling and installing once.
 PackageIdentifier: jzbz.rPGP
-PackageVersion: 0.1.6
+PackageVersion: 0.1.7
 InstallerType: inno
 Scope: user
 UpgradeBehavior: install
 Commands:
 - rpgp
 ProductCode: jzbz.rPGP_is1
-ReleaseDate: 2026-12-01
+ReleaseDate: 2026-12-07
 Installers:
 - Architecture: x64
-  InstallerUrl: https://github.com/jzbz/rpgp/releases/download/v0.1.6/rpgp-v0.1.6-x86_64-setup.exe
+  InstallerUrl: https://github.com/jzbz/rpgp/releases/download/v0.1.7/rpgp-v0.1.7-x86_64-setup.exe
   # Taken from the release's PGP-signed SHA256SUMS rather than computed here,
   # so the hash winget pins is the one covered by that signature.
-  InstallerSha256: AC87EE4EEBC3D8B245B5379C38EBFEAAE03231F94AA6C217078EEE1F8EE19C57
+  InstallerSha256: 14E6D6E63DD2C1B465B92F0438420A5D4EF1CF66814F8779AF61A2F9EBAA7ADD
 ManifestType: installer
 ManifestVersion: 1.12.0
