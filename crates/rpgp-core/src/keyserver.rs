@@ -186,13 +186,23 @@ fn read_system_store(
     std::panic::catch_unwind(read).unwrap_or_default()
 }
 
+/// `ring` as the `rustls` crypto provider.
+///
+/// `rustls` 0.23.48 deprecated `ring::default_provider` for lacking
+/// post-quantum key exchange; `ring` is kept intentionally to avoid pulling
+/// `aws-lc-rs` and CMake into the build.
+#[allow(deprecated)]
+fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// [`tls`] on the anchors it is handed.
 ///
 /// A seam for the tests, which need a CA of their own among the anchors: the
 /// store [`tls`] reads is found through the process's environment and read
 /// once per process, and a test running beside others may change neither.
 fn tls_trusting(roots: Arc<rustls::RootCertStore>) -> Result<rustls::ClientConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = ring_provider();
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| Error::invalid(format!("cannot configure TLS: {e}")))?
@@ -2105,17 +2115,15 @@ mod tests {
         use rustls::pki_types::pem::PemObject;
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![CertificateDer::from_pem_slice(INTERNAL_KEYSERVER).unwrap()],
-            PrivateKeyDer::from_pem_slice(INTERNAL_KEYSERVER).unwrap(),
-        )
-        .unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(ring_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from_pem_slice(INTERNAL_KEYSERVER).unwrap()],
+                PrivateKeyDer::from_pem_slice(INTERNAL_KEYSERVER).unwrap(),
+            )
+            .unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
