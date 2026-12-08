@@ -1,0 +1,74 @@
+# Maintainer: Jonathan Zeppettini <jz@jz.bz>
+
+pkgname=rpgp-gui
+_repo=rpgp
+pkgver=0.1.7
+pkgrel=1
+pkgdesc='OpenPGP certificate manager built with Rust, Sequoia, and Slint'
+arch=('x86_64' 'aarch64')
+url='https://rpgp.app/'
+license=('MIT')
+depends=(
+  'fontconfig'
+  'freetype2'
+  'gcc-libs'
+  'glibc'
+  'hicolor-icon-theme'
+  'libglvnd'
+  'libx11'
+  'libxcursor'
+  'libxi'
+  'libxkbcommon'
+  'libxrandr'
+  'sqlite'
+  'vulkan-icd-loader'
+  'wayland'
+)
+makedepends=(
+  'capnproto'
+  'cargo'
+  'pkgconf'
+)
+optdepends=(
+  'gnupg: smartcard signing and decryption via gpg-agent'
+)
+options=('!lto')
+source=("$_repo-$pkgver.tar.gz::https://github.com/jzbz/$_repo/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('61713d2b03123c00954bfa486924537b70378c285f1a7715a89e243d3813927c')
+
+prepare() {
+  cd "$_repo-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$_repo-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release -p rpgp-gui
+}
+
+check() {
+  cd "$_repo-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen
+}
+
+package() {
+  cd "$_repo-$pkgver"
+  # Installed as rpgp-gui so it coexists with Arch's official extra/rpgp CLI.
+  install -Dm755 target/release/rpgp "$pkgdir/usr/bin/rpgp-gui"
+  sed 's/^Exec=rpgp$/Exec=rpgp-gui/' crates/rpgp-gui/desktop/app.rpgp.rPGP.desktop \
+    | install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/app.rpgp.rPGP.desktop"
+  install -Dm644 crates/rpgp-gui/desktop/app.rpgp.rPGP.metainfo.xml \
+    "$pkgdir/usr/share/metainfo/app.rpgp.rPGP.metainfo.xml"
+  for size in 64 128 256; do
+    install -Dm644 "crates/rpgp-gui/desktop/app.rpgp.rPGP-${size}.png" \
+      "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/app.rpgp.rPGP.png"
+  done
+  install -Dm644 crates/rpgp-gui/desktop/app.rpgp.rPGP.svg \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/app.rpgp.rPGP.svg"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
