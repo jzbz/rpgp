@@ -1,5 +1,5 @@
 import { ListView, ScrollView } from "std-widgets.slint";
-import { Theme, Icons, Icon } from "theme.slint";
+import { Theme, Icons, Icon, SmoothCircle, SmoothRing } from "theme.slint";
 import { CertRow } from "types.slint";
 
 export enum Tone { neutral, ok, warn, danger, accent }
@@ -914,10 +914,20 @@ export component Monogram inherits Rectangle {
     width: root.size;
     height: root.size;
     border-radius: root.size / 2;
-    background: root.tint.transparentize(0.85);
-    border-width: 1px;
-    border-color: root.tint.transparentize(0.72);
+    background: transparent;
     horizontal-stretch: 0;
+
+    SmoothCircle {
+        width: parent.width;
+        height: parent.height;
+        fill-color: root.tint.transparentize(0.85);
+    }
+
+    SmoothRing {
+        width: parent.width;
+        height: parent.height;
+        ring-color: root.tint.transparentize(0.72);
+    }
 
     Text {
         text: root.initials;
@@ -1601,11 +1611,10 @@ component CertListRow inherits Rectangle {
                         alignment: center;
                         height: 20px;
 
-                        Rectangle {
+                        SmoothCircle {
                             width: 6px;
                             height: 6px;
-                            border-radius: 3px;
-                            background: Theme.ok;
+                            fill-color: Theme.ok;
                             y: (parent.height - self.height) / 2;
                         }
 
@@ -2000,14 +2009,13 @@ export component StatusBar inherits Rectangle {
         background: Theme.border;
     }
 
-    if root.busy: dot := Rectangle {
+    if root.busy: dot := SmoothCircle {
         x: Theme.s4;
         // Level with the first line, however many there are.
         y: (root.line-height - self.height) / 2;
         width: 7px;
         height: 7px;
-        border-radius: 4px;
-        background: Theme.accent;
+        fill-color: Theme.accent;
         // Pulses between 0.4 and 1, 700ms each way, for as long as the dot is
         // there. Worked out from the animation clock, because an `animate`
         // needs a value to change: this was a constant 0.4 with an endless

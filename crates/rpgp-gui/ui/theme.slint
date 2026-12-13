@@ -146,3 +146,21 @@ export component Icon inherits Image {
     width: 16px;
     height: 16px;
 }
+
+// HiDPI-smooth vector circles rasterized via Slint's resvg pipeline, avoiding
+// femtovg's half-pixel fringe stair-stepping on small circular Rectangles.
+export component SmoothCircle inherits Image {
+    in property <brush> fill-color: Theme.text;
+    accessible-role: none;
+    source: @image-url("icons/circle-fill.svg");
+    image-fit: contain;
+    colorize: root.fill-color;
+}
+
+export component SmoothRing inherits Image {
+    in property <brush> ring-color: Theme.border;
+    accessible-role: none;
+    source: @image-url("icons/circle-ring.svg");
+    image-fit: contain;
+    colorize: root.ring-color;
+}
