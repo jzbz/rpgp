@@ -120,6 +120,16 @@ winget install jzbz.rPGP                                                  # Wind
 
 Or install a downloaded bundle directly with `flatpak install ./rpgp-*.flatpak`.
 
+On Nix and NixOS, install the tagged release from the
+[`jzbz/nur`](https://github.com/jzbz/nur) flake (`github:jzbz/rpgp` builds
+`master` from this repository's `flake.nix`, and `nix develop` opens a build
+shell), or add `pkgs.nur.repos.jz.rpgp` through
+[NUR](https://github.com/nix-community/NUR):
+
+```bash
+nix profile install github:jzbz/nur#rpgp
+```
+
 The cask lives in `github.com/jzbz/homebrew-tap`, a tap of this project's own;
 `packaging/homebrew/README.md` says why that rather than homebrew-cask. Whatever
 the route, the signed `SHA256SUMS` on the release is worth checking first.
