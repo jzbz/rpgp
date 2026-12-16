@@ -117,16 +117,52 @@ pub fn is_usable(secret: &SecretKeyMaterial) -> bool {
     }
 }
 
+/// The curve name if `key` is an elliptic-curve key whose curve this build
+/// does not support (such as Brainpool or an unknown curve OID).
+pub(crate) fn unsupported_curve<P: KeyParts, R: KeyRole>(key: &Key<P, R>) -> Option<String> {
+    match key.mpis() {
+        mpi::PublicKey::EdDSA { curve, .. }
+        | mpi::PublicKey::ECDSA { curve, .. }
+        | mpi::PublicKey::ECDH { curve, .. }
+            if !curve.is_supported() =>
+        {
+            Some(curve.to_string())
+        }
+        _ => None,
+    }
+}
+
+/// Whether this build supports both `key`'s public-key algorithm and (for ECC
+/// keys) its elliptic curve.
+pub(crate) fn key_is_supported<P: KeyParts, R: KeyRole>(key: &Key<P, R>) -> bool {
+    key.pk_algo().is_supported() && unsupported_curve(key).is_none()
+}
+
+/// Whether `key` carries usable local secret key material.
+///
+/// Like [`is_usable`], plus for unencrypted secrets on supported algorithms and
+/// curves it checks [`belongs_to`] so forged or dummy plaintext MPIs cannot
+/// masquerade as usable local secrets or block fallback to gpg-agent.
+pub(crate) fn is_usable_key<P: KeyParts, R: KeyRole>(key: &Key<P, R>) -> bool {
+    match key.optional_secret() {
+        Some(SecretKeyMaterial::Unencrypted(unencrypted)) => {
+            !key_is_supported(key) || belongs_to(key, unencrypted)
+        }
+        Some(other) => is_usable(other),
+        None => false,
+    }
+}
+
 /// Whether this process can sign with `key` itself, without gpg-agent: its
-/// secret half is here as key material rather than a stub ([`is_usable`]), and
-/// its algorithm is one this build has.
+/// secret half is here as key material rather than a stub ([`is_usable_key`]),
+/// and its algorithm and curve are ones this build supports.
 ///
 /// Asked of the primary key by [`crate::certify::certify`], which goes to the
 /// agent for the primary when the answer is no, and by what tells the Certify
 /// button which keys the store can certify with, `primary_secret` on
 /// [`crate::CertSummary`], so that the two cannot come apart.
 pub fn can_sign_here<P: KeyParts, R: KeyRole>(key: &Key<P, R>) -> bool {
-    key.pk_algo().is_supported() && key.optional_secret().is_some_and(is_usable)
+    key_is_supported(key) && is_usable_key(key)
 }
 
 /// Decrypt `key` if it is passphrase-protected, otherwise hand it back as-is.
@@ -192,6 +228,20 @@ pub fn unlock<R: KeyRole>(
             return Err(Error::invalid(
                 "this key has no passphrase; leave the passphrase field empty",
             ));
+        }
+        if let SecretKeyMaterial::Unencrypted(unencrypted) = key.secret() {
+            if let Some(curve) = unsupported_curve(&key) {
+                return Err(Error::KeyUnusable {
+                    name: key.fingerprint().to_hex(),
+                    why: Unusable::Unsupported(curve),
+                });
+            }
+            if key_is_supported(&key) && !belongs_to(&key, unencrypted) {
+                return Err(Error::KeyUnusable {
+                    name: key.fingerprint().to_hex(),
+                    why: Unusable::Damaged,
+                });
+            }
         }
         return Ok(key);
     };
@@ -497,7 +547,7 @@ fn checksummed(plaintext: &[u8], checksum: SecretKeyChecksum) -> Option<&[u8]> {
 /// secret that answers it is one the operation after this can use. On
 /// Curve25519 it answers up to the bits X25519 sets and clears in a scalar
 /// before using it, as sequoia's own path does for a canonical secret.
-pub(crate) fn belongs_to<R: KeyRole>(key: &Key<SecretParts, R>, secret: &Unencrypted) -> bool {
+pub(crate) fn belongs_to<P: KeyParts, R: KeyRole>(key: &Key<P, R>, secret: &Unencrypted) -> bool {
     let public = key.parts_as_public();
     let Ok(mut pair) = KeyPair::new(public.clone().role_into_unspecified(), secret.clone()) else {
         return false;
@@ -1198,5 +1248,32 @@ mod tests {
                 "{label}: try_unlock must skip over-cap Argon2 keys without allocating"
             );
         }
+    }
+
+    #[test]
+    fn unlock_and_is_usable_key_reject_forged_unencrypted_secret_mpis() {
+        let key = primary(&KeyGenRequest::new("Alice <alice@example.org>"));
+        let other = primary(&KeyGenRequest::new("Bob <bob@example.org>"));
+        let forged = key.clone().add_secret(other.secret().clone()).0;
+
+        assert!(
+            !is_usable_key(&forged),
+            "unencrypted secret from another key must not report usable"
+        );
+        assert!(
+            !can_sign_here(&forged),
+            "can_sign_here must reject forged unencrypted secret MPIs"
+        );
+        let err = unlock(forged, None).expect_err("unlock must reject mismatched unencrypted MPIs");
+        assert!(
+            matches!(
+                err,
+                Error::KeyUnusable {
+                    why: Unusable::Damaged,
+                    ..
+                }
+            ),
+            "expected KeyUnusable::Damaged, got {err:?}"
+        );
     }
 }

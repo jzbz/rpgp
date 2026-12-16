@@ -1124,18 +1124,37 @@ fn wire_list(ui: &AppWindow, state: &Shared) {
                 let Some(ui) = ui_weak.upgrade() else {
                     return;
                 };
+                if refuse_while_busy(&ui) {
+                    return;
+                }
+                let dest = file.path().to_path_buf();
                 // The store out from a brief lock, as State::store asks: the
                 // write below goes through the document portal in a Flatpak,
-                // and a portal that stalls must not stall every worker with it.
+                // and a portal that stalls must not stall the UI thread or
+                // hold the state lock.
                 let (store, sandboxed) = {
                     let state = lock(&state);
                     (state.store.clone(), state.choose_outputs)
                 };
-                let outcome = store.export_file(std::slice::from_ref(&fingerprint), file.path());
-                ui.set_status(SharedString::from(match outcome {
-                    Ok(()) => format!("Exported to {}", shown_path(sandboxed, file.path())),
-                    Err(e) => shown_error(sandboxed, format!("Export failed: {e}")),
-                }));
+                ui.set_busy(true);
+                ui.set_status("Exporting…".into());
+                let ui_weak = ui.as_weak();
+                std::thread::spawn(move || {
+                    let _busy =
+                        BusyGuard(ui_weak.clone(), |ui, message| ui.set_status(message.into()));
+                    let outcome = store.export_file(std::slice::from_ref(&fingerprint), &dest);
+                    let status = match outcome {
+                        Ok(()) => format!("Exported to {}", shown_path(sandboxed, &dest)),
+                        Err(e) => shown_error(sandboxed, format!("Export failed: {e}")),
+                    };
+                    let _ = slint::invoke_from_event_loop(move || {
+                        let Some(ui) = ui_weak.upgrade() else {
+                            return;
+                        };
+                        ui.set_busy(false);
+                        ui.set_status(SharedString::from(status));
+                    });
+                });
             });
         }
     });
@@ -2153,15 +2172,27 @@ fn wire_decrypt_verify(ui: &AppWindow, state: &Shared) {
                 };
 
                 let path = file.path().to_path_buf();
-                // Reads only as far as the answer needs, which decides
-                // whether the dialog has to ask for the signed file as well.
-                // This used to read the whole file, here on the event loop.
-                let kind = ops::classify_file(&path);
-
                 let Some(ui) = ui_weak.upgrade() else {
                     return;
                 };
-                choose_dv_input(&ui, &state, path, kind);
+                if refuse_while_busy(&ui) || !ui.get_verify_open() {
+                    return;
+                }
+                // Classify on a worker thread so a stalled network filesystem
+                // or Flatpak document portal cannot block the Slint event loop.
+                ui.set_busy(true);
+                let (ui_weak, state) = (ui.as_weak(), state.clone());
+                std::thread::spawn(move || {
+                    let _busy = BusyGuard(ui_weak.clone(), report_in_decrypt_verify);
+                    let kind = ops::classify_file(&path);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        let Some(ui) = ui_weak.upgrade() else {
+                            return;
+                        };
+                        ui.set_busy(false);
+                        choose_dv_input(&ui, &state, path, kind);
+                    });
+                });
             });
         }
     });
@@ -2715,31 +2746,26 @@ fn wire_certify(ui: &AppWindow, state: &Shared) {
             // list, that click saw the value from before the first and wrote
             // the first click's answer again, so two clicks left a
             // certificate a trust root rather than back where it started.
-            // `detail` holds the bare hex fingerprint, so uppercased it is
-            // the key the store's own list is written under.
-            let outcome = {
+            //
+            // Run on a worker thread so the atomic write + fsync never blocks
+            // the Slint event loop.
+            let (store, selection_before) = {
                 let guard = lock(&state);
-                guard.store.trust_roots().and_then(|roots| {
-                    let was_root = roots.contains(&fingerprint.to_uppercase());
-                    guard.store.set_trust_root(&fingerprint, !was_root)
-                })
+                (guard.store.clone(), guard.selection_generation)
             };
-
-            match outcome {
-                Ok(()) => {
-                    // Trust roots change what the whole graph authenticates,
-                    // so this is a full recompute, not a row update.
-                    reload_after(
-                        &ui,
-                        &state,
-                        AfterReload {
-                            select: Some(fingerprint),
-                            ..Default::default()
-                        },
-                    );
-                }
-                Err(e) => ui.set_status(format!("Could not change trust root: {e}").into()),
-            }
+            ui.set_busy(true);
+            let (ui_weak, state) = (ui.as_weak(), state.clone());
+            std::thread::spawn(move || {
+                let _busy = BusyGuard(ui_weak.clone(), |ui, message| ui.set_status(message.into()));
+                let outcome = run_toggle_trust_root(&store, &fingerprint);
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(ui) = ui_weak.upgrade() else {
+                        return;
+                    };
+                    ui.set_busy(false);
+                    finish_toggle_trust_root(&ui, &state, fingerprint, selection_before, outcome);
+                });
+            });
         }
     });
 
@@ -2757,57 +2783,113 @@ fn wire_certify(ui: &AppWindow, state: &Shared) {
             if fingerprint.is_empty() {
                 return;
             }
+            let name = detail.primary_user_id.to_string();
 
-            // From the store rather than the list, as the trust-root toggle
-            // does and for the same reason.
-            let outcome = {
+            // From the store rather than the list, off the event loop, as the
+            // trust-root toggle does and for the same reasons.
+            let (store, selection_before) = {
                 let guard = lock(&state);
-                guard.store.sha1_accepted().and_then(|list| {
-                    let accepted = !list.contains(&fingerprint.to_uppercase());
-                    guard
-                        .store
-                        .set_sha1_accepted(&fingerprint, accepted)
-                        .map(|()| accepted)
-                })
+                (guard.store.clone(), guard.selection_generation)
             };
-
-            match outcome {
-                Ok(accepted) => {
-                    // A full reload for the same reason the trust-root toggle
-                    // takes one: the certificate is re-summarised under a
-                    // different policy, so its user IDs, subkeys and
-                    // capabilities all change with it.
-                    //
-                    // The message comes from what was just written rather than
-                    // from reading the row back. It used to read `detail` after
-                    // reselect, which only worked while the reload was
-                    // synchronous; the store is the authority either way.
-                    //
-                    // It names the certificate rather than saying "this one",
-                    // because it appears when the reload lands, and a user who
-                    // has picked another row by then stays on it. "No longer
-                    // accepted" beside a certificate that still is would be
-                    // read as a withdrawal that never happened.
-                    let name = &detail.primary_user_id;
-                    reload_after(
+            ui.set_busy(true);
+            let (ui_weak, state) = (ui.as_weak(), state.clone());
+            std::thread::spawn(move || {
+                let _busy = BusyGuard(ui_weak.clone(), |ui, message| ui.set_status(message.into()));
+                let outcome = run_toggle_sha1_accepted(&store, &fingerprint);
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(ui) = ui_weak.upgrade() else {
+                        return;
+                    };
+                    ui.set_busy(false);
+                    finish_toggle_sha1_accepted(
                         &ui,
                         &state,
-                        AfterReload {
-                            select: Some(fingerprint),
-                            status: Some(if accepted {
-                                format!(
-                                    "SHA-1 accepted for {name}. Signatures from it can now be checked; it still cannot be trusted or encrypted to."
-                                )
-                            } else {
-                                format!("SHA-1 no longer accepted for {name}.")
-                            }),
-                        },
+                        fingerprint,
+                        name,
+                        selection_before,
+                        outcome,
                     );
-                }
-                Err(e) => ui.set_status(format!("Could not change SHA-1 acceptance: {e}").into()),
-            }
+                });
+            });
         }
     });
+}
+
+fn run_toggle_trust_root(store: &Store, fingerprint: &str) -> rpgp_core::Result<()> {
+    store.trust_roots().and_then(|roots| {
+        let was_root = roots.contains(&fingerprint.to_uppercase());
+        store.set_trust_root(fingerprint, !was_root)
+    })
+}
+
+fn finish_toggle_trust_root(
+    ui: &AppWindow,
+    state: &Shared,
+    fingerprint: String,
+    selection_before: u64,
+    outcome: rpgp_core::Result<()>,
+) {
+    match outcome {
+        Ok(()) => {
+            // Trust roots change what the whole graph authenticates,
+            // so this is a full recompute, not a row update.
+            let select =
+                (lock(state).selection_generation == selection_before).then_some(fingerprint);
+            reload_after(
+                ui,
+                state,
+                AfterReload {
+                    select,
+                    ..Default::default()
+                },
+            );
+        }
+        Err(e) => ui.set_status(format!("Could not change trust root: {e}").into()),
+    }
+}
+
+fn run_toggle_sha1_accepted(store: &Store, fingerprint: &str) -> rpgp_core::Result<bool> {
+    store.sha1_accepted().and_then(|list| {
+        let accepted = !list.contains(&fingerprint.to_uppercase());
+        store
+            .set_sha1_accepted(fingerprint, accepted)
+            .map(|()| accepted)
+    })
+}
+
+fn finish_toggle_sha1_accepted(
+    ui: &AppWindow,
+    state: &Shared,
+    fingerprint: String,
+    name: String,
+    selection_before: u64,
+    outcome: rpgp_core::Result<bool>,
+) {
+    match outcome {
+        Ok(accepted) => {
+            // A full reload for the same reason the trust-root toggle
+            // takes one: the certificate is re-summarised under a
+            // different policy, so its user IDs, subkeys and
+            // capabilities all change with it.
+            let select =
+                (lock(state).selection_generation == selection_before).then_some(fingerprint);
+            reload_after(
+                ui,
+                state,
+                AfterReload {
+                    select,
+                    status: Some(if accepted {
+                        format!(
+                            "SHA-1 accepted for {name}. Signatures from it can now be checked; it still cannot be trusted or encrypted to."
+                        )
+                    } else {
+                        format!("SHA-1 no longer accepted for {name}.")
+                    }),
+                },
+            );
+        }
+        Err(e) => ui.set_status(format!("Could not change SHA-1 acceptance: {e}").into()),
+    }
 }
 
 /// The blocking half of Certify, run on a worker thread.
@@ -3188,12 +3270,20 @@ fn wire_lookup(ui: &AppWindow, state: &Shared) {
             ui.set_lookup_status("Searching…".into());
 
             let (ui_weak, state) = (ui_weak.clone(), state.clone());
+            let store = lock(&state).store.clone();
             let query = query.to_string();
             std::thread::spawn(move || {
                 let _busy = BusyGuard(ui_weak.clone(), report_in_lookup);
                 // Off the UI thread: this is a network round trip that can sit
-                // on a DNS timeout for seconds.
-                let outcome = rpgp_core::keyserver::lookup(&query);
+                // on a DNS timeout for seconds, and building `LookupRow`
+                // summaries validates every returned certificate under the
+                // policy and probes the store.
+                let outcome =
+                    rpgp_core::keyserver::lookup_with_truncation(&query).map(|res| {
+                        let rows: Vec<LookupRow> =
+                            res.found.iter().map(|f| lookup_row(&store, f)).collect();
+                        (res.found, rows, res.truncated)
+                    });
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(ui) = ui_weak.upgrade() else {
                         return;
@@ -3202,20 +3292,22 @@ fn wire_lookup(ui: &AppWindow, state: &Shared) {
                     ui.set_lookup_searched(true);
 
                     match outcome {
-                        Ok(found) => {
-                            let mut guard = lock(&state);
-                            let rows: Vec<LookupRow> =
-                                found.iter().map(|f| lookup_row(&guard.store, f)).collect();
+                        Ok((found, rows, truncated)) => {
                             let count = rows.len();
-                            guard.lookup_results = found;
-                            drop(guard);
+                            lock(&state).lookup_results = found;
 
                             ui.set_lookup_results(ModelRc::new(VecModel::from(rows)));
                             ui.set_lookup_status(
                                 if count == 0 {
                                     "Nothing found for that.".to_string()
+                                } else if truncated {
+                                    format!(
+                                        "Showing the first {count} certificate(s) (results truncated). Check the fingerprint against the owner before trusting it."
+                                    )
                                 } else {
-                                    format!("{count} certificate(s) found. Check the fingerprint against the owner before trusting it.")
+                                    format!(
+                                        "{count} certificate(s) found. Check the fingerprint against the owner before trusting it."
+                                    )
                                 }
                                 .into(),
                             );
@@ -3236,43 +3328,64 @@ fn wire_lookup(ui: &AppWindow, state: &Shared) {
             if refuse_while_busy(&ui) {
                 return;
             }
-            let outcome = {
+            let (store, found) = {
                 let guard = lock(&state);
                 match usize::try_from(index)
                     .ok()
                     .and_then(|i| guard.lookup_results.get(i))
+                    .cloned()
                 {
-                    Some(found) => guard.store.insert(&found.cert).map(|()| {
-                        display::text(
-                            &rpgp_core::CertSummary::from_cert(&found.cert).primary_user_id,
-                        )
-                    }),
+                    Some(found) => (guard.store.clone(), found),
                     None => return,
                 }
             };
 
-            match outcome {
-                Ok(who) => {
-                    // The lookup dialog's own line is not touched by
-                    // apply_filter, so it is set here; the main status line is.
-                    ui.set_lookup_status(
-                        format!("Imported {who}. It is unverified until you certify it.").into(),
-                    );
-                    reload_after(
-                        &ui,
-                        &state,
-                        AfterReload {
-                            status: Some(format!("Imported {who} from the network")),
-                            ..Default::default()
-                        },
-                    );
-                }
-                Err(e) => {
-                    ui.set_lookup_status(display::text(&format!("Import failed: {e}")).into())
-                }
-            }
+            ui.set_busy(true);
+            ui.set_lookup_status("Importing…".into());
+            let (ui_weak, state) = (ui.as_weak(), state.clone());
+            std::thread::spawn(move || {
+                let _busy = BusyGuard(ui_weak.clone(), report_in_lookup);
+                let outcome = run_lookup_import(&store, &found);
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(ui) = ui_weak.upgrade() else {
+                        return;
+                    };
+                    ui.set_busy(false);
+                    finish_lookup_import(&ui, &state, outcome);
+                });
+            });
         }
     });
+}
+
+fn run_lookup_import(
+    store: &Store,
+    found: &rpgp_core::keyserver::Found,
+) -> rpgp_core::Result<String> {
+    store
+        .insert(&found.cert)
+        .map(|()| display::text(&rpgp_core::CertSummary::from_cert(&found.cert).primary_user_id))
+}
+
+fn finish_lookup_import(ui: &AppWindow, state: &Shared, outcome: rpgp_core::Result<String>) {
+    match outcome {
+        Ok(who) => {
+            // The lookup dialog's own line is not touched by
+            // apply_filter, so it is set here; the main status line is.
+            ui.set_lookup_status(
+                format!("Imported {who}. It is unverified until you certify it.").into(),
+            );
+            reload_after(
+                ui,
+                state,
+                AfterReload {
+                    status: Some(format!("Imported {who} from the network")),
+                    ..Default::default()
+                },
+            );
+        }
+        Err(e) => ui.set_lookup_status(display::text(&format!("Import failed: {e}")).into()),
+    }
 }
 
 // ------------------------------------------------------------------ lifecycle
@@ -3991,13 +4104,17 @@ fn report_in_notepad(ui: &AppWindow, message: String) {
 /// dash-escaped (`- -----BEGIN ...`), so an unescaped `-----BEGIN PGP MESSAGE-----`
 /// line never appears in one.
 fn is_cleartext_signed_message(text: &str) -> bool {
+    fn trim_trailing(line: &str) -> &str {
+        line.trim_end_matches([' ', '\t', '\r'])
+    }
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     text.lines()
-        .map(str::trim)
+        .map(trim_trailing)
         .find(|line| line.starts_with("-----BEGIN PGP ") && line.ends_with("-----"))
         .is_some_and(|line| line == "-----BEGIN PGP SIGNED MESSAGE-----")
         && !text
             .lines()
-            .any(|line| line.trim() == "-----BEGIN PGP MESSAGE-----")
+            .any(|line| trim_trailing(line) == "-----BEGIN PGP MESSAGE-----")
 }
 
 /// The blocking half of the notepad.
@@ -4537,10 +4654,28 @@ fn wire_revoke(ui: &AppWindow, state: &Shared) {
                 let Some(ui) = ui_weak.upgrade() else {
                     return;
                 };
+                if refuse_while_busy(&ui) {
+                    return;
+                }
+                let dest = file.path().to_path_buf();
                 let sandboxed = lock(&state).choose_outputs;
-                // Staged and renamed, never copied in place; see
-                // copy_private_file.
-                ui.set_status(save_revocation_cert_status(sandboxed, &source, file.path()).into());
+                // Off the UI thread: staged and renamed, never copied in place;
+                // see copy_private_file.
+                ui.set_busy(true);
+                ui.set_status("Saving revocation certificate…".into());
+                let ui_weak = ui.as_weak();
+                std::thread::spawn(move || {
+                    let _busy =
+                        BusyGuard(ui_weak.clone(), |ui, message| ui.set_status(message.into()));
+                    let status = save_revocation_cert_status(sandboxed, &source, &dest);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        let Some(ui) = ui_weak.upgrade() else {
+                            return;
+                        };
+                        ui.set_busy(false);
+                        ui.set_status(status.into());
+                    });
+                });
             });
         }
     });
@@ -5254,17 +5389,26 @@ fn land_survey(
         let mut rows_changed = false;
         let (can_certify, certifiers_changed) = {
             let mut guard = lock(state);
-            let certifiers_before = agent_certifiers(&guard.all);
-            for summary in Arc::make_mut(&mut guard.all).iter_mut() {
-                if let Some(holds) = agent_keys.get(&summary.fingerprint) {
-                    let before = summary.card_serial().map(str::to_owned);
-                    summary.agent = holds.clone();
-                    rows_changed |= summary.card_serial() != before.as_deref();
+            let any_agent_changed = guard.all.iter().any(|summary| {
+                agent_keys
+                    .get(&summary.fingerprint)
+                    .is_some_and(|holds| summary.agent != *holds)
+            });
+            let certifiers_before = any_agent_changed.then(|| agent_certifiers(&guard.all));
+            if any_agent_changed {
+                for summary in Arc::make_mut(&mut guard.all).iter_mut() {
+                    if let Some(holds) = agent_keys.get(&summary.fingerprint)
+                        && summary.agent != *holds
+                    {
+                        let before = summary.card_serial().map(str::to_owned);
+                        summary.agent = holds.clone();
+                        rows_changed |= summary.card_serial() != before.as_deref();
+                    }
                 }
             }
             (
                 guard.all.iter().any(can_certify_with),
-                agent_certifiers(&guard.all) != certifiers_before,
+                certifiers_before.is_some_and(|before| agent_certifiers(&guard.all) != before),
             )
         };
         // The Certify button, whether or not a row changed. The reload that
@@ -5404,11 +5548,11 @@ pub fn visible(all: &[CertSummary], filter: &str, scope: Scope, sort: Sort) -> V
     shown
 }
 
-/// The rows the list model is built from, for the same reason.
+/// Materialize a `CertRow` for every matching certificate.
 ///
-/// Note what this does today: one `CertRow` per *matching* certificate, each
-/// about thirty heap strings, however few of them the window can show. That is
-/// the cost a lazy model would remove, and the reason this is public.
+/// The live certificate list uses [`CertListModel`] to materialize rows lazily
+/// on demand; this eager helper stays public for the `keystroke` benchmark's
+/// baseline comparison against eager row construction.
 pub fn visible_rows(all: &[CertSummary], filter: &str, scope: Scope, sort: Sort) -> Vec<CertRow> {
     visible(all, filter, scope, sort)
         .iter()
@@ -5542,7 +5686,9 @@ fn refilter(ui: &AppWindow, state: &Shared, change: impl FnOnce(&mut State)) {
 /// dialog at all, while a card holding only subkeys was listed in it, and
 /// failed at the last step for want of the primary.
 fn can_certify_with(summary: &CertSummary) -> bool {
-    summary.can_certify && (summary.primary_secret || summary.agent.certify.is_some())
+    summary.validity == rpgp_core::Validity::Valid
+        && summary.can_certify
+        && (summary.primary_secret || summary.agent.certify.is_some())
 }
 
 /// A certificate as the list and the details pane show it.
@@ -7945,18 +8091,18 @@ mod tests {
         let store = lock(&state).store.clone();
 
         let is_root = || store.trust_roots().unwrap().contains(&fingerprint);
-        ui.invoke_toggle_trust_root();
+        run_toggle_trust_root(&store, &fingerprint).unwrap();
         assert!(is_root(), "the first click makes it a trust root");
-        ui.invoke_toggle_trust_root();
+        run_toggle_trust_root(&store, &fingerprint).unwrap();
         assert!(
             !is_root(),
             "the second, before the list has caught up, should take it back"
         );
 
         let accepted = || store.sha1_accepted().unwrap().contains(&fingerprint);
-        ui.invoke_toggle_sha1_accepted();
+        run_toggle_sha1_accepted(&store, &fingerprint).unwrap();
         assert!(accepted(), "the first click accepts SHA-1");
-        ui.invoke_toggle_sha1_accepted();
+        run_toggle_sha1_accepted(&store, &fingerprint).unwrap();
         assert!(
             !accepted(),
             "the second, before the list has caught up, should withdraw it"
@@ -8524,9 +8670,9 @@ mod tests {
 
         // Both still work once nothing is in flight.
         ui.set_busy(false);
-        ui.invoke_toggle_trust_root();
+        run_toggle_trust_root(&store, &fingerprint).unwrap();
         assert!(is_root());
-        ui.invoke_toggle_sha1_accepted();
+        run_toggle_sha1_accepted(&store, &fingerprint).unwrap();
         assert!(accepted());
     }
 
@@ -8587,7 +8733,7 @@ mod tests {
         assert!(!is_root(&restored));
         assert_eq!(detail.authentication, "unverified");
 
-        ui.invoke_toggle_trust_root();
+        run_toggle_trust_root(&store, &restored).unwrap();
         assert!(is_root(&restored), "ticking Trust root should make it one");
 
         // The pane as the reload that toggle started would leave it: ticked
@@ -8602,7 +8748,7 @@ mod tests {
             "the reload's web of trust left out a key the pane draws ticked"
         );
 
-        ui.invoke_toggle_trust_root();
+        run_toggle_trust_root(&store, &restored).unwrap();
         assert!(!is_root(&restored), "unticking should take it back");
     }
 
@@ -8658,7 +8804,10 @@ mod tests {
         let state = state_for(store);
         let ui = window_for(&state);
         click_row(&ui, &state, &alice);
-        ui.invoke_toggle_sha1_accepted();
+        let name = ui.get_detail().primary_user_id.to_string();
+        let selection_before = lock(&state).selection_generation;
+        let outcome = run_toggle_sha1_accepted(&lock(&state).store.clone(), &alice);
+        finish_toggle_sha1_accepted(&ui, &state, alice.clone(), name, selection_before, outcome);
         // The event loop has not run, so the reload cannot have landed yet.
         click_row(&ui, &state, &bob);
 
@@ -10209,8 +10358,9 @@ mod tests {
         };
         let listed = lookup_row(&lock(&state).store, &found);
         assert_eq!(listed.primary_user_id, SHOWN);
-        lock(&state).lookup_results = vec![found];
-        ui.invoke_lookup_import(0);
+        let store = lock(&state).store.clone();
+        let outcome = run_lookup_import(&store, &found);
+        finish_lookup_import(&ui, &state, outcome);
         assert_eq!(
             ui.get_lookup_status(),
             format!("Imported {SHOWN}. It is unverified until you certify it.")
@@ -11541,6 +11691,103 @@ mod tests {
         assert_eq!(
             tone, 1,
             "genuine cleartext signature gets tone 1: {summary}"
+        );
+
+        // 4. An indented `    -----BEGIN PGP MESSAGE-----` inside a cleartext
+        // body is not dash-escaped and must still classify as cleartext-signed.
+        let (indented_csf, _, _, _) = run_notepad(
+            &state,
+            0,
+            "example:\n    -----BEGIN PGP MESSAGE-----\nend",
+            0,
+            "",
+            "",
+        )
+        .expect("cleartext sign with indented marker succeeds");
+        assert!(
+            is_cleartext_signed_message(&indented_csf),
+            "indented armor header inside cleartext body must stay cleartext-signed"
+        );
+        let (verified, _, tone, _) = run_notepad(&state, 3, &indented_csf, 0, "", "")
+            .expect("cleartext-signed message with indented marker verifies");
+        assert_eq!(
+            verified.trim(),
+            "example:\n    -----BEGIN PGP MESSAGE-----\nend"
+        );
+        assert_eq!(tone, 1);
+    }
+
+    #[test]
+    fn decrypt_or_verify_handles_cleartext_signed_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("certs.d"), dir.path().join("secrets")).unwrap();
+        let alice = generated("Alice <alice@example.org>").cert;
+        store.insert_secret(&alice).unwrap();
+
+        let mut signed = Vec::new();
+        ops::sign_cleartext(&alice, None, b"signed file body\n", &mut signed).unwrap();
+        let input = dir.path().join("notice.txt.asc");
+        std::fs::write(&input, &signed).unwrap();
+        assert_eq!(ops::classify_file(&input), InputKind::Message);
+
+        let state = state_for(store);
+        let store_arc = lock(&state).store.clone();
+        lock(&state).all = read_store(&store_arc).unwrap().all;
+
+        let (summary, tone, rows) = decrypt_or_verify(
+            &state,
+            &store_arc,
+            Some(input.clone()),
+            InputKind::Message,
+            None,
+            "",
+            None,
+        )
+        .expect("Decrypt / Verify must succeed on cleartext-signed files");
+        assert!(summary.contains("not encrypted"), "got: {summary}");
+        assert!(summary.contains("Signature verified"), "got: {summary}");
+        assert_eq!(tone, 2);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].good && rows[0].authenticated);
+
+        let written = std::fs::read_to_string(dir.path().join("notice.txt")).unwrap();
+        assert_eq!(written.trim(), "signed file body");
+    }
+
+    #[test]
+    fn land_survey_skips_arc_clone_when_agent_annotations_are_unchanged() {
+        i_slint_backend_testing::init_no_event_loop();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("certs.d"), dir.path().join("secrets")).unwrap();
+        let alice = generated("Alice <alice@example.org>").cert;
+        let fp = alice.fingerprint().to_hex();
+        store.insert(&alice).unwrap();
+
+        let state = state_for(store);
+        let ui = window_for(&state);
+        let generation = lock(&state).reload_generation;
+
+        let mut agent_keys = std::collections::HashMap::new();
+        agent_keys.insert(
+            fp.clone(),
+            rpgp_core::agent::AgentHolds {
+                sign: Some(rpgp_core::agent::AgentKey {
+                    keygrip: "0123456789ABCDEF0123456789ABCDEF01234567".to_string(),
+                    card_serial: None,
+                }),
+                ..Default::default()
+            },
+        );
+
+        // First survey updates the annotation.
+        land_survey(&ui, &state, generation, &agent_keys, &[]);
+        let shared_ref = Arc::clone(&lock(&state).all);
+
+        // Second identical survey must not clone the Vec behind Arc.
+        land_survey(&ui, &state, generation, &agent_keys, &[]);
+        assert!(
+            Arc::ptr_eq(&shared_ref, &lock(&state).all),
+            "unchanged agent survey must not trigger Arc::make_mut"
         );
     }
 }

@@ -9,7 +9,7 @@ import { CertList, RevocationBanner, ScopeTabs, StatusBar } from "../widgets.sli
 export { RevokeOffer } from "../widgets.slint";
 import { SignEncryptDialog, CertifyDialog, NotepadDialog, DeleteDialog } from "../dialogs.slint";
 import { KeygenDialog, DecryptVerifyDialog, RevokeDialog, LifecycleDialog } from "../dialogs.slint";
-import { ImportRevocationDialog, DetailsDialog, LookupDialog } from "../dialogs.slint";
+import { ImportRevocationDialog, DetailsDialog, LookupDialog, AboutDialog } from "../dialogs.slint";
 import { CertRow, LookupRow, PendingRevocationRow, RecipientRow, UserIdDetailRow, UserIdRow, SignatureRow } from "../types.slint";
 
 // The fonts the app bundles, imported as app-window.slint imports them. Slint
@@ -765,6 +765,39 @@ export component LongSelectProbe inherits Probe {
                 "Key 1", "Key 2", "Key 3", "Key 4", "Key 5", "Key 6",
                 "Key 7", "Key 8", "Key 9", "Key 10", "Key 11", "Key 12",
             ];
+            current <=> root.current;
+            changed(index) => { root.changes += 1; }
+        }
+    }
+}
+
+export component AboutProbe inherits Probe {
+    in-out property <int> link-opens: 0;
+    width: 620px;
+    height: 620px;
+
+    AboutDialog {
+        width: 100%;
+        height: 100%;
+        version: "0.1.7";
+        open-link => { root.link-opens += 1; }
+    }
+}
+
+export component KeyedSelectProbe inherits Probe {
+    in-out property <int> current: 0;
+    in-out property <int> changes: 0;
+
+    width: 400px;
+    height: 360px;
+
+    VerticalLayout {
+        alignment: start;
+        padding: 20px;
+        Select {
+            label: "Sign as";
+            model: ["Alice <alice@example.org>", "Alice <alice@example.org>"];
+            key-ids: ["AAAA1111BBBB2222", "CCCC3333DDDD4444"];
             current <=> root.current;
             changed(index) => { root.changes += 1; }
         }

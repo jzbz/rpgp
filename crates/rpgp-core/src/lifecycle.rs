@@ -198,7 +198,7 @@ pub fn set_expiry(
             .clone()
             .parts_into_secret()
             .ok()
-            .filter(|key| crate::secret::is_usable(key.secret()));
+            .filter(crate::secret::is_usable_key);
 
         match (needs_backsig, secret) {
             (true, None) => signatures.push(rebind_subkey(
@@ -822,10 +822,32 @@ fn rebind_subkey(
             ))
         })?;
 
-    Ok(SignatureBuilder::from(binding.clone())
+    use sequoia_openpgp::packet::signature::subpacket::{SubpacketTag, SubpacketValue};
+
+    let mut builder = SignatureBuilder::from(binding.clone())
         .set_signature_creation_time(when)?
-        .set_key_validity_period(validity)?
-        .sign_subkey_binding(signer, primary, subkey)?)
+        .set_key_validity_period(validity)?;
+    // Preserve only verified embedded back-signature subpacket(s) from the
+    // unhashed area (which GnuPG places there) rather than copying arbitrary
+    // third-party unhashed subpackets appended in transit.
+    let verified_backsigs: Vec<_> = binding
+        .unhashed_area()
+        .subpackets(SubpacketTag::EmbeddedSignature)
+        .filter(|sp| {
+            matches!(
+                sp.value(),
+                SubpacketValue::EmbeddedSignature(backsig)
+                    if backsig.verify_primary_key_binding(primary, subkey).is_ok()
+            )
+        })
+        .cloned()
+        .collect();
+    builder.unhashed_area_mut().clear();
+    for sp in verified_backsigs {
+        builder.unhashed_area_mut().add(sp)?;
+    }
+
+    Ok(builder.sign_subkey_binding(signer, primary, subkey)?)
 }
 
 fn unlock_primary(
@@ -3055,6 +3077,109 @@ mod tests {
                 .iter()
                 .any(|u| u.text == WORK && !u.revoked),
             "the newly self-signed user ID must be live on the key"
+        );
+    }
+
+    #[test]
+    fn rebind_subkey_preserves_verified_unhashed_backsig_and_strips_junk() {
+        use sequoia_openpgp::packet::signature::subpacket::{
+            NotationData, NotationDataFlags, Subpacket, SubpacketTag, SubpacketValue,
+        };
+
+        let cert = generate(&KeyGenRequest::new("Alice <alice@example.org>"))
+            .unwrap()
+            .cert;
+        let policy = policy();
+        let valid = cert.with_policy(&policy, None).unwrap();
+        let signing_ka = valid
+            .keys()
+            .subkeys()
+            .for_signing()
+            .next()
+            .expect("generated cert has signing subkey");
+
+        let mut primary_signer = cert
+            .primary_key()
+            .key()
+            .clone()
+            .parts_into_secret()
+            .unwrap()
+            .into_keypair()
+            .unwrap();
+        let mut subkey_signer = signing_ka
+            .key()
+            .clone()
+            .parts_into_secret()
+            .unwrap()
+            .into_keypair()
+            .unwrap();
+
+        // Build a GnuPG-shaped binding with a verified backsig in the unhashed
+        // area alongside a stranger-injected unhashed Notation subpacket.
+        let backsig = SignatureBuilder::new(SignatureType::PrimaryKeyBinding)
+            .sign_primary_key_binding(
+                &mut subkey_signer,
+                cert.primary_key().key(),
+                signing_ka.key(),
+            )
+            .unwrap();
+        let mut builder = SignatureBuilder::from(signing_ka.binding_signature().clone());
+        builder
+            .hashed_area_mut()
+            .remove_all(SubpacketTag::EmbeddedSignature);
+        builder.unhashed_area_mut().clear();
+        builder
+            .unhashed_area_mut()
+            .add(Subpacket::new(SubpacketValue::EmbeddedSignature(backsig), false).unwrap())
+            .unwrap();
+        builder
+            .unhashed_area_mut()
+            .add(
+                Subpacket::new(
+                    SubpacketValue::NotationData(NotationData::new(
+                        "attacker@example.invalid",
+                        b"injected",
+                        NotationDataFlags::empty(),
+                    )),
+                    false,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let binding = builder
+            .sign_subkey_binding(
+                &mut primary_signer,
+                cert.primary_key().key(),
+                signing_ka.key(),
+            )
+            .unwrap();
+
+        let when = SystemTime::now() + Duration::from_secs(5);
+        let rebound = rebind_subkey(
+            &mut primary_signer,
+            cert.primary_key().key(),
+            signing_ka.key(),
+            &binding,
+            Some(when + Duration::from_secs(3600)),
+            when,
+        )
+        .unwrap();
+
+        assert_eq!(
+            rebound
+                .unhashed_area()
+                .subpackets(SubpacketTag::EmbeddedSignature)
+                .count(),
+            1,
+            "verified unhashed back-signature must be preserved"
+        );
+        assert_eq!(
+            rebound
+                .unhashed_area()
+                .subpackets(SubpacketTag::NotationData)
+                .count(),
+            0,
+            "arbitrary third-party unhashed subpackets must be stripped"
         );
     }
 }

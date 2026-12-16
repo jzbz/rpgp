@@ -334,11 +334,25 @@ impl CertSummary {
         // the direction a picker can afford to be wrong in.
         let (mut can_certify, mut can_sign, mut can_encrypt) = (false, false, false);
         if let Some(vc) = usable {
-            for ka in vc.keys().alive().revoked(false).supported() {
+            let primary = vc.primary_key();
+            if primary.alive().is_ok()
+                && crate::secret::key_is_supported(primary.key())
+                && primary
+                    .key_flags()
+                    .is_none_or(|flags| flags.for_certification())
+            {
+                can_certify = true;
+            }
+            for ka in vc
+                .keys()
+                .alive()
+                .revoked(false)
+                .supported()
+                .filter(|ka| crate::secret::key_is_supported(ka.key()))
+            {
                 let Some(flags) = ka.key_flags() else {
                     continue;
                 };
-                can_certify |= flags.for_certification();
                 can_sign |= flags.for_signing();
                 can_encrypt |= crate::ops::is_encryption_key(&flags);
             }
@@ -500,15 +514,56 @@ impl Needle {
     /// Whether this is part of `text`, a user ID or a part of one, in any
     /// case.
     pub fn in_text(&self, text: &str) -> bool {
+        if self.text.is_empty() {
+            return true;
+        }
+        if self.text.is_ascii() && text.is_ascii() {
+            return contains_ascii_ignore_case(text.as_bytes(), self.text.as_bytes());
+        }
         text.to_lowercase().contains(&self.text)
     }
 
     /// Whether this is part of `hex`, a fingerprint or key ID, in any case,
     /// whether it was typed grouped or not.
     pub fn in_hex(&self, hex: &str) -> bool {
+        if self.text.is_empty() {
+            return true;
+        }
+        if hex.is_ascii() {
+            let haystack = hex.as_bytes();
+            let matches_text =
+                self.text.is_ascii() && contains_ascii_ignore_case(haystack, self.text.as_bytes());
+            return matches_text
+                || self
+                    .hex
+                    .as_ref()
+                    .is_some_and(|h| contains_ascii_ignore_case(haystack, h.as_bytes()));
+        }
         let hex = hex.to_lowercase();
         hex.contains(&self.text) || self.hex.as_ref().is_some_and(|h| hex.contains(h))
     }
+}
+
+/// Zero-allocation case-insensitive ASCII substring search where
+/// `needle_lower_ascii` is already lowercase ASCII.
+fn contains_ascii_ignore_case(haystack: &[u8], needle_lower_ascii: &[u8]) -> bool {
+    let Some((&first, rest)) = needle_lower_ascii.split_first() else {
+        return true;
+    };
+    let Some(last_start) = haystack.len().checked_sub(needle_lower_ascii.len()) else {
+        return false;
+    };
+    for i in 0..=last_start {
+        if haystack[i].to_ascii_lowercase() == first
+            && haystack[i + 1..i + 1 + rest.len()]
+                .iter()
+                .zip(rest)
+                .all(|(&h, &n)| h.to_ascii_lowercase() == n)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// One subkey, flattened for the details dialog.
@@ -920,5 +975,63 @@ mod tests {
             !summary.matches(&Needle::new(&short)),
             "{short:?} is two characters apart, not a fingerprint"
         );
+    }
+
+    #[test]
+    fn can_certify_allows_flagless_primary_and_rejects_expired_primary() {
+        use sequoia_openpgp::Packet;
+        use sequoia_openpgp::packet::key::{Key4, PrimaryRole, SecretParts};
+        use sequoia_openpgp::packet::signature::SignatureBuilder;
+        use sequoia_openpgp::packet::{Key, UserID};
+        use sequoia_openpgp::types::{Curve, KeyFlags, SignatureType};
+
+        // Construct a minimal certificate whose primary binding omits KeyFlags.
+        let primary: Key<SecretParts, PrimaryRole> =
+            Key4::generate_ecc(true, Curve::Ed25519).unwrap().into();
+        let mut signer = primary.clone().into_keypair().unwrap();
+        let uid = UserID::from("Flagless <flagless@example.org>");
+        let binding = SignatureBuilder::new(SignatureType::PositiveCertification)
+            .set_signature_creation_time(primary.creation_time())
+            .unwrap()
+            .sign_userid_binding(&mut signer, primary.parts_as_public(), &uid)
+            .unwrap();
+        let flagless = Cert::from_packets(
+            [
+                Packet::from(primary),
+                Packet::from(uid),
+                Packet::from(binding),
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+        let summary = CertSummary::from_cert(&flagless);
+        assert_eq!(summary.validity, Validity::Valid);
+        assert!(
+            summary.can_certify,
+            "a live, supported primary without KeyFlags must set can_certify"
+        );
+
+        // Primary with KeyFlags omitting certification + subkey carrying C must NOT set can_certify.
+        let (subkey_c_only, _) = sequoia_openpgp::cert::CertBuilder::new()
+            .set_primary_key_flags(KeyFlags::empty().set_signing())
+            .add_userid("NoCertPrimary <nocert@example.org>")
+            .add_subkey(KeyFlags::empty().set_certification(), None, None)
+            .generate()
+            .unwrap();
+        let no_cert_summary = CertSummary::from_cert(&subkey_c_only);
+        assert!(
+            !no_cert_summary.can_certify,
+            "a subkey C flag must not set can_certify when primary lacks certification"
+        );
+    }
+
+    #[test]
+    fn needle_matches_ascii_and_unicode_case_insensitively() {
+        assert!(Needle::new("ALICE").in_text("alice@example.org"));
+        assert!(Needle::new("alice").in_text("ALICE@EXAMPLE.ORG"));
+        assert!(!Needle::new("bob").in_text("alice@example.org"));
+        assert!(Needle::new("élodie").in_text("Élodie <elodie@example.org>"));
+        assert!(Needle::new("0xDEADBEEF").in_hex("00112233deadbeef4455"));
+        assert!(Needle::new("DEAD BEEF").in_hex("00112233deadbeef4455"));
     }
 }

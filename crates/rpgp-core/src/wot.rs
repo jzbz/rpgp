@@ -16,11 +16,100 @@
 //! since it no longer checks the target's status; the workspace Cargo.toml says
 //! why rPGP is held at 0.15.2.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::sync::Arc;
+use std::time::SystemTime;
 
-use sequoia_openpgp::{Cert, Fingerprint};
-use sequoia_wot::Network;
+use sequoia_openpgp::{Cert, Fingerprint, KeyHandle};
+use sequoia_wot::store::{
+    CertStore as WotCertStore, Store as WotStore, StoreError as WotStoreError,
+};
+use sequoia_wot::{CertSynopsis, CertificationSet, Depth, Network};
+
+/// Wrapper around [`WotCertStore`] that caches [`CertSynopsis`] per fingerprint.
+///
+/// `sequoia_wot::store::CertStore::lookup_synopsis_by_fpr` re-validates a
+/// certificate under the policy on every call. Authenticating a certificate
+/// with many User IDs calls it once per User ID, which becomes quadratic in the
+/// User ID count; caching each fingerprint's synopsis once keeps it linear.
+struct CachedSynopsisStore<S> {
+    inner: S,
+    synopses: RefCell<HashMap<Fingerprint, Option<CertSynopsis>>>,
+}
+
+impl<S: WotStore> CachedSynopsisStore<S> {
+    fn new(inner: S) -> Self {
+        Self {
+            inner,
+            synopses: RefCell::new(HashMap::new()),
+        }
+    }
+}
+
+impl<S: WotStore> WotStore for CachedSynopsisStore<S> {
+    fn reference_time(&self) -> SystemTime {
+        self.inner.reference_time()
+    }
+
+    fn iter_fingerprints<'a>(&'a self) -> Box<dyn Iterator<Item = Fingerprint> + 'a> {
+        self.inner.iter_fingerprints()
+    }
+
+    fn lookup_synopses(&self, kh: &KeyHandle) -> sequoia_openpgp::Result<Vec<CertSynopsis>> {
+        if let KeyHandle::Fingerprint(fpr) = kh {
+            return self.lookup_synopsis_by_fpr(fpr).map(|s| vec![s]);
+        }
+        self.inner.lookup_synopses(kh)
+    }
+
+    fn lookup_synopsis_by_fpr(
+        &self,
+        fingerprint: &Fingerprint,
+    ) -> sequoia_openpgp::Result<CertSynopsis> {
+        if let Some(cached) = self.synopses.borrow().get(fingerprint) {
+            return cached.clone().ok_or_else(|| {
+                WotStoreError::NotFound(KeyHandle::from(fingerprint.clone())).into()
+            });
+        }
+        let synopsis = self.inner.lookup_synopsis_by_fpr(fingerprint).ok();
+        self.synopses
+            .borrow_mut()
+            .insert(fingerprint.clone(), synopsis.clone());
+        synopsis.ok_or_else(|| WotStoreError::NotFound(KeyHandle::from(fingerprint.clone())).into())
+    }
+
+    fn certifications_of(
+        &self,
+        target: &Fingerprint,
+        min_depth: Depth,
+    ) -> sequoia_openpgp::Result<Arc<Vec<CertificationSet>>> {
+        self.inner.certifications_of(target, min_depth)
+    }
+
+    fn certified_userids_of(&self, fpr: &Fingerprint) -> Vec<sequoia_openpgp::packet::UserID> {
+        self.inner.certified_userids_of(fpr)
+    }
+
+    fn certified_userids(&self) -> Vec<(Fingerprint, sequoia_openpgp::packet::UserID)> {
+        self.inner.certified_userids()
+    }
+
+    fn lookup_synopses_by_userid(
+        &self,
+        userid: sequoia_openpgp::packet::UserID,
+    ) -> Vec<Fingerprint> {
+        self.inner.lookup_synopses_by_userid(userid)
+    }
+
+    fn lookup_synopses_by_email(
+        &self,
+        email: &str,
+    ) -> Vec<(Fingerprint, sequoia_openpgp::packet::UserID)> {
+        self.inner.lookup_synopses_by_email(email)
+    }
+}
 
 /// How well a certificate's identity is backed by the web of trust.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -87,9 +176,12 @@ where
     }
 
     let policy = crate::policy();
-    let Ok(network) =
-        Network::from_cert_refs(certs.iter().map(|c| &**c), &policy, None, roots.as_slice())
+    let Ok(wot_store) =
+        WotCertStore::from_cert_refs(certs.iter().map(|c| &**c), &policy, SystemTime::now())
     else {
+        return HashMap::new();
+    };
+    let Ok(network) = Network::new(CachedSynopsisStore::new(wot_store), roots.as_slice()) else {
         return HashMap::new();
     };
 
@@ -135,6 +227,12 @@ where
         }
         let key = fingerprint.to_hex().to_uppercase();
         for ua in cert.userids() {
+            // Skip User IDs with neither self-signatures nor third-party
+            // certifications: sequoia-wot can never authenticate them, and an
+            // unsigned User ID flood would otherwise cause redundant queries.
+            if ua.certifications().next().is_none() && ua.self_signatures().next().is_none() {
+                continue;
+            }
             let paths = network.authenticate(
                 ua.userid().clone(),
                 fingerprint.clone(),
@@ -711,6 +809,39 @@ mod tests {
             vouched_for(&store),
             Authentication::Unknown,
             "a root taken away must stop authenticating what it vouched for"
+        );
+    }
+
+    #[test]
+    fn unsigned_user_id_flood_does_not_affect_authenticated_binding() {
+        use sequoia_openpgp::Packet;
+        use sequoia_openpgp::packet::UserID;
+
+        let (_dir, store) = scratch();
+        let me = generate(&KeyGenRequest::new("Me <me@example.org>"))
+            .unwrap()
+            .cert;
+        let mut packets: Vec<Packet> = Vec::new();
+        for i in 0..200 {
+            packets.push(Packet::from(UserID::from(format!(
+                "Unsigned {i} <u{i}@example.invalid>"
+            ))));
+        }
+        let flooded = me.clone().insert_packets(packets).unwrap().0;
+        store.insert_secret(&flooded).unwrap();
+
+        let certs = store.certs().unwrap();
+        let roots: Vec<String> = store.effective_roots().unwrap().into_iter().collect();
+        let authenticated = authenticate_all(&certs, &roots);
+
+        let fpr = flooded.fingerprint().to_hex();
+        assert_eq!(
+            for_user_id(&authenticated, &fpr, "Me <me@example.org>"),
+            Authentication::Full
+        );
+        assert_eq!(
+            for_user_id(&authenticated, &fpr, "Unsigned 0 <u0@example.invalid>"),
+            Authentication::Unknown
         );
     }
 }

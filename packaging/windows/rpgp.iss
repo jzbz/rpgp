@@ -2,7 +2,7 @@
 ; self-contained rpgp.exe that every release already ships.
 ;
 ; The windows job of .github/workflows/release.yml compiles it with the Inno
-; Setup it pins, 7.1.0, and the script uses directives that compiler has and
+; Setup it pins, 7.1.1, and the script uses directives that compiler has and
 ; 6.x does not, so an older one stops at the first rather than building
 ; something else. To compile it by hand, from the root of the repository:
 ;
@@ -116,6 +116,9 @@ CloseApplications=yes
 ; runner is the moment it was built or copied, and storing it would make two
 ; compiles of the same bytes differ.
 Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "rpgp.exe"; Flags: ignoreversion notimestamp
+Source: "..\..\LICENSE"; DestDir: "{app}\licenses"; DestName: "LICENSE.txt"; Flags: ignoreversion notimestamp
+Source: "..\..\crates\rpgp-gui\ui\fonts\LICENSE"; DestDir: "{app}\licenses"; DestName: "LICENSE-FONTS.txt"; Flags: ignoreversion notimestamp
+Source: "..\..\crates\rpgp-gui\ui\icons\LICENSE"; DestDir: "{app}\licenses"; DestName: "LICENSE-ICONS.txt"; Flags: ignoreversion notimestamp
 
 [Icons]
 ; The Start Menu entry, and the reason this installer exists. No desktop

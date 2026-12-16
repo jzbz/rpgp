@@ -1,12 +1,12 @@
 //! What one keystroke in the search box costs.
 //!
-//! `apply_filter` runs on every keystroke, on the Slint event loop, and it
-//! builds a `CertRow` for every *matching* certificate — roughly thirty heap
-//! strings each — although the ListView instantiates only the rows the window
-//! can show. That is the claim behind the lazy-model proposal, and this is
-//! what measures it: if row building dominates, a model that builds rows on
-//! demand turns a cost that scales with the keyring into one that scales with
-//! the window.
+//! `apply_filter` runs on every keystroke, on the Slint event loop. The live
+//! certificate list uses a lazy `CertListModel` that computes only the filtered
+//! and sorted indices (`visible()`) up front and materializes `CertRow` values
+//! on demand for visible rows. This benchmark compares that lazy path against
+//! eager `visible_rows()` materialization — roughly thirty heap strings per
+//! matching certificate — showing how the lazy model keeps keystroke cost
+//! proportional to the window rather than the keyring.
 //!
 //! Reported against a frame budget, because that is the unit that matters: a
 //! keystroke slower than about 16ms is a visible stall, not a slow function.
@@ -97,14 +97,14 @@ fn main() {
             time(samples, || visible(&all, "", Scope::All, Sort::MineFirst)),
         );
         report(
-            "visible_rows() — a keystroke",
+            "visible_rows() — eager baseline",
             n,
             time(samples, || {
                 visible_rows(&all, "", Scope::All, Sort::MineFirst)
             }),
         );
 
-        // What a lazy model would actually build: the rows on screen.
+        // What the lazy CertListModel actually builds: the rows on screen.
         let shown = visible(&all, "", Scope::All, Sort::MineFirst);
         let window: Vec<&CertSummary> = shown.iter().take(15).filter_map(|&i| all.get(i)).collect();
         report(

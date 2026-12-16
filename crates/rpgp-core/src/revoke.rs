@@ -620,17 +620,28 @@ fn revocation_signatures(path: &Path) -> Result<Vec<Signature>> {
 /// or carries the key as a subkey; whether the revocation takes is what
 /// decides.
 fn target_of(store: &Store, signature: &Signature) -> Result<Cert> {
+    const MAX_ISSUERS: usize = 64;
     let mut last = None;
+    let mut seen_handles = std::collections::HashSet::new();
     let mut tried = BTreeSet::new();
     for handle in signature.get_issuers() {
-        let Ok(cert) = store.lookup(&handle.to_string()) else {
+        let key = handle.to_string();
+        if seen_handles.contains(&key) {
+            continue;
+        }
+        if seen_handles.len() >= MAX_ISSUERS {
+            break;
+        }
+        let lookup = store.lookup_ref(&key);
+        seen_handles.insert(key);
+        let Ok(cert) = lookup else {
             continue;
         };
         if !tried.insert(cert.fingerprint()) {
             continue;
         }
         if revokes(&cert, signature) {
-            return Ok(cert);
+            return Ok((*cert).clone());
         }
         last = Some(Error::invalid(format!(
             "that signature does not revoke {}",
@@ -1108,7 +1119,7 @@ fn certification_signer(
         .clone()
         .parts_into_secret()
         .ok()
-        .filter(|key| key.pk_algo().is_supported() && crate::secret::is_usable(key.secret()));
+        .filter(crate::secret::can_sign_here);
 
     // No usable local secret means a card key: hand the agent the certificate
     // and let it find the primary by keygrip, as certify() does — but through

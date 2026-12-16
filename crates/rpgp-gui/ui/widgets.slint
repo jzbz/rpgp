@@ -864,11 +864,26 @@ export component Select inherits Rectangle {
                         background: option.has-hover ? Theme.hover
                             : (index == root.current ? Theme.selected : transparent);
 
+                        accessible-role: list-item;
+                        accessible-label: root.key-ids[index] == "" ? label : label + ", key ID " + root.key-ids[index];
+                        accessible-enabled: root.enabled;
+                        accessible-item-selectable: true;
+                        accessible-item-selected: index == root.current;
+                        accessible-item-index: index;
+                        accessible-action-default => {
+                            if (root.enabled) {
+                                root.current = index;
+                                root.changed(index);
+                                popup.close();
+                            }
+                        }
+
                         HorizontalLayout {
                             padding-left: Theme.s2;
                             padding-right: Theme.s2;
                             spacing: Theme.s2;
                             Text {
+                                accessible-role: none;
                                 text: label;
                                 color: Theme.text;
                                 font-size: Theme.t-md;

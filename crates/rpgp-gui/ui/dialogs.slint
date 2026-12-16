@@ -2475,29 +2475,56 @@ export component AboutDialog inherits DialogShell {
 
         // The icon and the pointer cursor are the affordance: Slint has no
         // text decoration, so a link cannot be underlined.
-        link := TouchArea {
+        link-box := Rectangle {
+            height: 24px;
+            border-radius: Theme.r-sm;
             accessible-role: button;
             accessible-label: "Open rpgp.app";
             accessible-action-default => { root.open-link(); }
-            height: 24px;
-            mouse-cursor: MouseCursor.pointer;
-            clicked => { root.open-link(); }
 
-            HorizontalLayout {
-                spacing: 6px;
-                alignment: start;
-                Icon {
-                    glyph: Icons.link;
-                    tint: link.has-hover ? Theme.accent-hover : Theme.accent;
-                    y: (parent.height - self.height) / 2;
+            link-key := FocusScope {
+                width: 0px;
+                focus-on-tab-navigation: true;
+                focus-on-click: true;
+                key-pressed(event) => {
+                    if (event.text == " " || event.text == "\n") {
+                        root.open-link();
+                        return accept;
+                    }
+                    return reject;
                 }
-                Text {
-                    text: "rpgp.app";
-                    color: link.has-hover ? Theme.accent-hover : Theme.accent;
-                    font-size: Theme.t-lg;
-                    font-weight: Theme.w-medium;
-                    vertical-alignment: center;
+            }
+
+            link := TouchArea {
+                mouse-cursor: MouseCursor.pointer;
+                clicked => { root.open-link(); }
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    Icon {
+                        glyph: Icons.link;
+                        tint: link.has-hover || link-key.has-focus ? Theme.accent-hover : Theme.accent;
+                        y: (parent.height - self.height) / 2;
+                    }
+                    Text {
+                        text: "rpgp.app";
+                        color: link.has-hover || link-key.has-focus ? Theme.accent-hover : Theme.accent;
+                        font-size: Theme.t-lg;
+                        font-weight: Theme.w-medium;
+                        vertical-alignment: center;
+                    }
                 }
+            }
+
+            if link-key.has-focus: Rectangle {
+                border-width: 2px;
+                border-color: Theme.accent;
+                border-radius: Theme.r-sm + 1px;
+                x: -2px;
+                y: -2px;
+                width: parent.width + 4px;
+                height: parent.height + 4px;
             }
         }
 
@@ -2530,7 +2557,8 @@ export component AboutDialog inherits DialogShell {
             // this line does not stand in for it.
             FieldRow { label: "Made with Slint"; value: "slint.dev — royalty-free desktop licence"; }
             FieldRow { label: "Sequoia-PGP"; value: "sequoia-pgp.org — LGPL-2.0-or-later"; }
-            FieldRow { label: "Lucide"; value: "lucide.dev — ISC licence"; }
+            FieldRow { label: "Lucide"; value: "lucide.dev — ISC licence (Feather icons: MIT)"; }
+            FieldRow { label: "Fonts"; value: "Geist, Source Code Pro, Geo — SIL OFL 1.1"; }
         }
 
         Divider { }

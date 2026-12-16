@@ -732,6 +732,11 @@ jobs:
           done
           iconutil -c icns rpgp.iconset -o "$APP/Contents/Resources/rpgp.icns"
 
+          mkdir -p "$APP/Contents/Resources/licenses"
+          cp LICENSE "$APP/Contents/Resources/licenses/LICENSE"
+          cp crates/rpgp-gui/ui/fonts/LICENSE "$APP/Contents/Resources/licenses/LICENSE-FONTS"
+          cp crates/rpgp-gui/ui/icons/LICENSE "$APP/Contents/Resources/licenses/LICENSE-ICONS"
+
           # None of the YAML indentation reaches the file: the block scalar
           # this script lives in strips it before bash runs, so the heredoc
           # starts at column 0, and its closing PLIST has to stay level with

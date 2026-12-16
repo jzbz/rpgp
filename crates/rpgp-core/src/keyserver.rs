@@ -528,23 +528,41 @@ fn keyserver() -> String {
         .unwrap_or_else(|| DEFAULT_KEYSERVER.to_string())
 }
 
+/// Maximum number of certificates parsed and returned from a single network
+/// lookup reply.
+pub const MAX_LOOKUP_CERTS: usize = 64;
+
+/// The outcome of a network lookup, including whether the server returned more
+/// certificates than [`MAX_LOOKUP_CERTS`].
+#[derive(Debug, Clone)]
+pub struct LookupOutcome {
+    pub found: Vec<Found>,
+    pub truncated: bool,
+}
+
 /// Look `query` up, preferring the Web Key Directory.
 ///
 /// `query` is an e-mail address, a fingerprint or a key ID. Only an address can
 /// be looked up over WKD, since the protocol is defined in terms of one.
 pub fn lookup(query: &str) -> Result<Vec<Found>> {
+    Ok(lookup_with_truncation(query)?.found)
+}
+
+/// [`lookup`], also reporting whether the reply was capped at
+/// [`MAX_LOOKUP_CERTS`].
+pub fn lookup_with_truncation(query: &str) -> Result<LookupOutcome> {
     let query = query.trim();
     if query.is_empty() {
         return Err(Error::invalid("nothing to look up"));
     }
 
     if query.contains('@')
-        && let Ok(found) = lookup_wkd(query)
-        && !found.is_empty()
+        && let Ok(outcome) = lookup_wkd_with_truncation(query, resolves)
+        && !outcome.found.is_empty()
     {
-        return Ok(found);
+        return Ok(outcome);
     }
-    lookup_keyserver(query)
+    lookup_keyserver_with_truncation(query)
 }
 
 /// Fetch from the address's own domain.
@@ -567,6 +585,13 @@ pub fn lookup_wkd(address: &str) -> Result<Vec<Found>> {
 /// the hosts a lookup may reach has to fix that choice rather than inherit it,
 /// or it silently asserts about whichever URL the machine happened to pick.
 fn lookup_wkd_resolving(address: &str, resolves: impl FnOnce(&str) -> bool) -> Result<Vec<Found>> {
+    Ok(lookup_wkd_with_truncation(address, resolves)?.found)
+}
+
+fn lookup_wkd_with_truncation(
+    address: &str,
+    resolves: impl FnOnce(&str) -> bool,
+) -> Result<LookupOutcome> {
     let (local, domain) = address
         .rsplit_once('@')
         .ok_or_else(|| Error::invalid(format!("{address} is not an e-mail address")))?;
@@ -605,10 +630,16 @@ fn lookup_wkd_resolving(address: &str, resolves: impl FnOnce(&str) -> bool) -> R
     if domain.chars().any(|c| {
         matches!(c, '/' | '\\' | '?' | '#' | ':' | '@') || c.is_whitespace() || c.is_control()
     }) {
-        return Ok(Vec::new());
+        return Ok(LookupOutcome {
+            found: Vec::new(),
+            truncated: false,
+        });
     }
     let Ok(parsed_direct) = reqwest::Url::parse(&direct) else {
-        return Ok(Vec::new());
+        return Ok(LookupOutcome {
+            found: Vec::new(),
+            truncated: false,
+        });
     };
     let is_domain_host = parsed_direct
         .host_str()
@@ -619,7 +650,10 @@ fn lookup_wkd_resolving(address: &str, resolves: impl FnOnce(&str) -> bool) -> R
         || !parsed_direct.username().is_empty()
         || parsed_direct.password().is_some()
     {
-        return Ok(Vec::new());
+        return Ok(LookupOutcome {
+            found: Vec::new(),
+            truncated: false,
+        });
     }
 
     let url = wkd_url(advanced, direct, resolves);
@@ -628,19 +662,28 @@ fn lookup_wkd_resolving(address: &str, resolves: impl FnOnce(&str) -> bool) -> R
     // not a certificate has no key for this address, which is not a failure to
     // report: `lookup` falls through to the keyserver either way.
     let Ok(bytes) = get(&url, Peer::Elsewhere) else {
-        return Ok(Vec::new());
+        return Ok(LookupOutcome {
+            found: Vec::new(),
+            truncated: false,
+        });
     };
-    let Ok(certs) = parse(&bytes) else {
-        return Ok(Vec::new());
+    let Ok((certs, truncated)) = parse(&bytes) else {
+        return Ok(LookupOutcome {
+            found: Vec::new(),
+            truncated: false,
+        });
     };
 
-    Ok(only_the_requested_address(certs, address)
-        .into_iter()
-        .map(|cert| Found {
-            cert,
-            source: Source::WebKeyDirectory,
-        })
-        .collect())
+    Ok(LookupOutcome {
+        found: only_the_requested_address(certs, address)
+            .into_iter()
+            .map(|cert| Found {
+                cert,
+                source: Source::WebKeyDirectory,
+            })
+            .collect(),
+        truncated,
+    })
 }
 
 /// Which of the two WKD URLs to fetch: the advanced one whenever
@@ -817,8 +860,8 @@ fn answers_the_query(certs: Vec<Cert>, query: &str) -> Vec<Cert> {
             .filter(|cert| {
                 handle.aliases(cert.key_handle())
                     || cert.keys().subkeys().any(|ka| {
-                        ka.self_signatures().next().is_some()
-                            && handle.aliases(ka.key().key_handle())
+                        handle.aliases(ka.key().key_handle())
+                            && ka.self_signatures().next().is_some()
                     })
             })
             .collect();
@@ -853,27 +896,35 @@ fn normalized_address(address: &str) -> Option<String> {
 /// Whether `ua` is an identity the certificate signed for itself, naming
 /// `wanted` — which must already be normalised by [`normalized_address`].
 fn names_address(ua: &UserIDAmalgamation<'_>, wanted: &str) -> bool {
-    // Sequoia hands out no self-signature it has not verified, so this is the
-    // certificate speaking rather than whoever last handled it.
-    ua.self_signatures().next().is_some()
-        && ua.userid().email_normalized().ok().flatten().as_deref() == Some(wanted)
+    // Check the normalised address first so non-matching User IDs do not pay
+    // for self-signature checks; Sequoia hands out only verified self-sigs.
+    ua.userid().email_normalized().ok().flatten().as_deref() == Some(wanted)
+        && ua.self_signatures().next().is_some()
 }
 
 /// Fetch from a HKPS keyserver.
 pub fn lookup_keyserver(query: &str) -> Result<Vec<Found>> {
+    Ok(lookup_keyserver_with_truncation(query)?.found)
+}
+
+fn lookup_keyserver_with_truncation(query: &str) -> Result<LookupOutcome> {
     let url = format!(
         "{}/pks/lookup?op=get&options=mr&search={}",
         keyserver(),
         percent_encode(query)
     );
     let bytes = get(&url, Peer::Keyserver)?;
-    Ok(answers_the_query(parse(&bytes)?, query)
-        .into_iter()
-        .map(|cert| Found {
-            cert,
-            source: Source::Keyserver,
-        })
-        .collect())
+    let (certs, truncated) = parse(&bytes)?;
+    Ok(LookupOutcome {
+        found: answers_the_query(certs, query)
+            .into_iter()
+            .map(|cert| Found {
+                cert,
+                source: Source::Keyserver,
+            })
+            .collect(),
+        truncated,
+    })
 }
 
 /// The local part hashed and z-base-32 encoded, as WKD defines it:
@@ -965,14 +1016,19 @@ fn get(url: &str, peer: Peer) -> Result<Vec<u8>> {
     outcome
 }
 
-fn parse(bytes: &[u8]) -> Result<Vec<Cert>> {
+fn parse(bytes: &[u8]) -> Result<(Vec<Cert>, bool)> {
     let mut out = Vec::new();
+    let mut truncated = false;
     // A keyserver can serve several certificates; a broken one among them
     // should not lose the rest, so failures are dropped rather than returned.
     for cert in CertParser::from_bytes(bytes)?.flatten() {
+        if out.len() >= MAX_LOOKUP_CERTS {
+            truncated = true;
+            break;
+        }
         out.push(cert);
     }
-    Ok(out)
+    Ok((out, truncated))
 }
 
 /// What a keyserver did with an upload.
@@ -1540,22 +1596,38 @@ mod tests {
     fn the_keyserver_exemption_covers_only_the_keyserver() {
         let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
 
-        // (1) A WKD address whose domain is the configured keyserver's host.
-        // The resolver is pinned so the fetch is the direct URL, the one whose
-        // host is `localhost` and so the one the exemption would cover: left
-        // to the machine's own resolver this asserts about whichever URL that
-        // machine picks, and systemd-resolved answers for
-        // `openpgpkey.localhost`, whose host the exemption never named.
+        // (1) A WKD address whose portless domain is the configured keyserver's
+        // host. The resolver is pinned so the fetch picks the direct URL whose
+        // host is `localhost` (the host the keyserver exemption names), and
+        // `saw_wkd_url` proves the portless domain passed domain validation and
+        // actually reached `wkd_url` and `get(..., Peer::Elsewhere)`.
         let (port, hits) = serve_counting(bait_reply());
         unsafe { std::env::set_var("RPGP_KEYSERVER", format!("https://localhost:{port}")) };
-        let found = lookup_wkd_resolving(&format!("alice@localhost:{port}"), |_| false)
-            .expect("a WKD fetch that is refused is not an error, it is nothing found");
-        // A shape check and not a guard check: an address whose domain half
-        // carries a port does not parse, so the filter keeps nothing whatever
-        // the fetch did. The hit count below is what has teeth here.
+        let mut saw_wkd_url = false;
+        let found = lookup_wkd_resolving("alice@localhost", |_| {
+            saw_wkd_url = true;
+            false
+        })
+        .expect("a WKD fetch that is refused is not an error, it is nothing found");
         assert!(
-            found.is_empty(),
-            "an address that does not parse must match no user ID"
+            saw_wkd_url,
+            "the portless domain must pass validation and reach wkd_url / Peer::Elsewhere"
+        );
+        assert!(found.is_empty());
+
+        // Also assert directly that `get(..., Peer::Elsewhere)` refuses
+        // `localhost` on the counting server's port while `RPGP_KEYSERVER`
+        // names `localhost`, so the refusal is `Guarded`'s IP filter rather
+        // than a closed port 443.
+        let err = get(
+            &format!("https://localhost:{port}/.well-known/openpgpkey/hu/x"),
+            Peer::Elsewhere,
+        )
+        .expect_err("a Peer::Elsewhere fetch to localhost borrowed the keyserver's exemption")
+        .to_string();
+        assert!(
+            err.contains("lookup failed"),
+            "refused for the wrong reason: {err}"
         );
         assert_eq!(
             hits.load(Ordering::SeqCst),
@@ -2508,7 +2580,7 @@ mod tests {
         // Asserted on the armoring the stand-in serves rather than on the
         // certificate in hand, because a splice that did not survive the trip
         // would leave the fetch below passing for the wrong reason.
-        let served = parse(&spliced.armored().to_vec().unwrap()).unwrap();
+        let (served, _) = parse(&spliced.armored().to_vec().unwrap()).unwrap();
         assert!(
             served.iter().any(|cert| {
                 cert.keys().any(|ka| {
@@ -2662,5 +2734,29 @@ mod tests {
                 "{bad:?}: expected empty results, got {found:?}"
             );
         }
+    }
+
+    #[test]
+    fn parse_caps_lookup_results_and_reports_truncation() {
+        let cert = crate::keygen::generate(&crate::keygen::KeyGenRequest::new(
+            "Alice <alice@example.org>",
+        ))
+        .unwrap()
+        .cert;
+        let mut one = Vec::new();
+        sequoia_openpgp::serialize::Serialize::serialize(&cert, &mut one).unwrap();
+
+        let mut many = Vec::with_capacity(one.len() * (MAX_LOOKUP_CERTS + 3));
+        for _ in 0..(MAX_LOOKUP_CERTS + 3) {
+            many.extend_from_slice(&one);
+        }
+
+        let (parsed, truncated) = parse(&many).unwrap();
+        assert_eq!(parsed.len(), MAX_LOOKUP_CERTS);
+        assert!(truncated, "exceeding MAX_LOOKUP_CERTS must set truncated");
+
+        let (single, single_truncated) = parse(&one).unwrap();
+        assert_eq!(single.len(), 1);
+        assert!(!single_truncated);
     }
 }

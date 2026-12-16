@@ -1474,10 +1474,9 @@ fn delete_key_does_nothing_until_the_key_id_is_typed() {
 /// copying it. A TextArea that is actually disabled refuses that, but it also
 /// refuses a selection, which is why the output is read-only instead.
 ///
-/// Read-only does not cover everything. Slint's middle-click paste of the
-/// primary selection does not look at it, so on Linux a middle click still
-/// rewrites the output, as it did before; the testing backend has no primary
-/// selection with which to show that.
+/// Middle-click paste of the primary selection into read-only `TextInput`
+/// widgets is refused upstream since Slint 1.19.1; the testing backend has no
+/// primary selection with which to exercise that path here.
 #[test]
 fn the_notepad_output_can_be_selected_but_not_rewritten_by_assistive_technology() {
     i_slint_backend_testing::init_no_event_loop();
@@ -4498,4 +4497,60 @@ fn long_untrusted_user_id_in_subtitle_keeps_dialog_buttons_visible() {
     revoke.set_target_name(huge.as_str().into());
     revoke.show().unwrap();
     check_buttons("RevokeDialog", &revoke, ["Cancel", "Revoke key"]);
+}
+
+#[test]
+fn select_popup_options_expose_accessible_list_items_and_default_action() {
+    i_slint_backend_testing::init_no_event_loop();
+    use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+
+    let probe = KeyedSelectProbe::new().unwrap();
+    probe.show().unwrap();
+
+    // Open the popup via the combobox's accessible default action.
+    control(&probe, "Sign as", AccessibleRole::Combobox).invoke_accessible_default_action();
+
+    let first = ElementHandle::find_by_accessible_label(
+        &probe,
+        "Alice <alice@example.org>, key ID AAAA1111BBBB2222",
+    )
+    .find(|e| e.accessible_role() == Some(AccessibleRole::ListItem))
+    .expect("first popup option must be a ListItem with combined label and key ID");
+    let second = ElementHandle::find_by_accessible_label(
+        &probe,
+        "Alice <alice@example.org>, key ID CCCC3333DDDD4444",
+    )
+    .find(|e| e.accessible_role() == Some(AccessibleRole::ListItem))
+    .expect("second popup option must be a ListItem with combined label and key ID");
+
+    assert_eq!(first.accessible_item_selected(), Some(true));
+    assert_eq!(second.accessible_item_selected(), Some(false));
+
+    second.invoke_accessible_default_action();
+    assert_eq!(probe.get_current(), 1);
+    assert_eq!(probe.get_changes(), 1);
+}
+
+#[test]
+fn about_dialog_link_is_keyboard_focusable_and_activatable() {
+    i_slint_backend_testing::init_no_event_loop();
+    use i_slint_backend_testing::AccessibleRole;
+    use slint::platform::Key;
+
+    let probe = AboutProbe::new().unwrap();
+    probe.show().unwrap();
+
+    // Confirm the link is published as a button and works via AT default action.
+    control(&probe, "Open rpgp.app", AccessibleRole::Button).invoke_accessible_default_action();
+    assert_eq!(probe.get_link_opens(), 1);
+
+    // Tab onto the link's FocusScope and activate with Enter and Space.
+    press(&probe, Key::Tab);
+    press(&probe, Key::Return);
+    press(&probe, Key::Space);
+    assert_eq!(
+        probe.get_link_opens(),
+        3,
+        "Enter and Space on the focused rpgp.app link must activate it"
+    );
 }

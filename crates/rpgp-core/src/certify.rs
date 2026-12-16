@@ -558,9 +558,15 @@ pub(crate) fn standing<'a>(
     // that one a later withdrawal already takes back reads as withdrawn rather
     // than as waiting to be withdrawn again. Only withdrawals that verify
     // count towards it, for the reason [`own_withdrawals`] gives.
+    let newest_withdrawal: std::cell::OnceCell<Option<SystemTime>> = std::cell::OnceCell::new();
     let ahead = |signature: &Signature| {
-        let then = own_withdrawals(ua, target, certifier)
-            .filter_map(|withdrawal| withdrawal.signature_creation_time())
+        let withdrawal = *newest_withdrawal.get_or_init(|| {
+            own_withdrawals(ua, target, certifier)
+                .filter_map(|withdrawal| withdrawal.signature_creation_time())
+                .max()
+        });
+        let then = withdrawal
+            .into_iter()
             .chain(signature.signature_creation_time())
             .max()
             .unwrap_or(now);

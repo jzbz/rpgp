@@ -1,9 +1,9 @@
 //! Message operations: encrypt, decrypt, sign, verify.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufWriter, ErrorKind, Read, Write};
+use std::io::{BufWriter, Cursor, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 use sequoia_openpgp::Fingerprint;
@@ -252,9 +252,13 @@ fn encryption_candidates<'a>(
 fn encryption_keys<'a>(
     valid: &ValidCert<'a>,
 ) -> Vec<ValidErasedKeyAmalgamation<'a, key::PublicParts>> {
-    let transport: Vec<_> = encryption_candidates(valid, false).collect();
+    let transport: Vec<_> = encryption_candidates(valid, false)
+        .filter(|ka| crate::secret::key_is_supported(ka.key()))
+        .collect();
     if transport.is_empty() {
-        encryption_candidates(valid, true).collect()
+        encryption_candidates(valid, true)
+            .filter(|ka| crate::secret::key_is_supported(ka.key()))
+            .collect()
     } else {
         transport
     }
@@ -348,7 +352,7 @@ pub fn decrypt(
 /// verification result are what the buffered form produced.
 pub fn decrypt_stream<R: std::io::Read + Send + Sync>(
     store: &Store,
-    source: R,
+    mut source: R,
     passwords: &[&str],
     mut sink: impl Write,
 ) -> Result<VerifyResult> {
@@ -361,7 +365,34 @@ pub fn decrypt_stream<R: std::io::Read + Send + Sync>(
     let policy = sha1_policy_or_strict(store);
     let helper = Helper::new(store, passwords, &policy);
 
-    let mut decryptor = DecryptorBuilder::from_reader(source)?
+    // Peek the prefix so cleartext-signed messages (`-----BEGIN PGP SIGNED MESSAGE-----`)
+    // route through `VerifierBuilder` (which performs CSF transformation)
+    // instead of failing in `DecryptorBuilder`, while still streaming the rest
+    // of the file without buffering it whole.
+    let mut head = Vec::new();
+    source
+        .by_ref()
+        .take(CLASSIFY_PREFIX_BYTES)
+        .read_to_end(&mut head)
+        .map_err(|e| Error::io("reading message", e))?;
+    let cleartext = is_cleartext_signed_bytes(&head);
+    let reader = Cursor::new(head).chain(source);
+
+    if cleartext {
+        let mut verifier = VerifierBuilder::from_reader(reader)?
+            .with_policy(policy.verification(), None, helper)
+            .map_err(as_made)?;
+        std::io::copy(&mut verifier, &mut sink).map_err(|e| Error::io("verifying message", e))?;
+
+        let helper = verifier.into_helper();
+        return Ok(VerifyResult {
+            signatures: helper.signatures,
+            encrypted: false,
+            decrypted_with: None,
+        });
+    }
+
+    let mut decryptor = DecryptorBuilder::from_reader(reader)?
         .with_policy(policy.verification(), None, helper)
         .map_err(as_made)?;
     std::io::copy(&mut decryptor, &mut sink).map_err(|e| Error::io("decrypting message", e))?;
@@ -583,7 +614,7 @@ fn signing_keypair(
         .revoked(false)
         .supported()
         .for_signing()
-        .find(|ka| crate::secret::is_usable(ka.key().secret()))
+        .find(|ka| crate::secret::can_sign_here(ka.key()))
     else {
         return Ok(Box::new(crate::agent::signer_for(cert)?));
     };
@@ -631,6 +662,12 @@ struct Helper<'a> {
     /// message rather than for one of its encryption containers. See
     /// [`Argon2Budget`].
     argon2: Argon2Budget,
+    /// What the sender's Iterated+Salted S2K parameters may still cost, for
+    /// this whole message across nested encryption containers. See
+    /// [`IteratedBudget`].
+    iterated: IteratedBudget,
+    /// Signature packets seen so far in this message, capped in [`VerificationHelper::inspect`].
+    signature_packets: usize,
 }
 
 impl<'a> Helper<'a> {
@@ -647,11 +684,31 @@ impl<'a> Helper<'a> {
             decrypted_with: None,
             encrypted: false,
             argon2: Argon2Budget::new(),
+            iterated: IteratedBudget::new(),
+            signature_packets: 0,
         }
     }
 }
 
+/// Maximum number of signature packets verified in a single message.
+const MAX_SIGNATURES: usize = 64;
+
+/// Maximum number of distinct issuer handles resolved in `Helper::get_certs`.
+const MAX_VERIFICATION_ISSUERS: usize = 128;
+
 impl VerificationHelper for Helper<'_> {
+    fn inspect(&mut self, pp: &sequoia_openpgp::parse::PacketParser<'_>) -> anyhow::Result<()> {
+        if matches!(pp.packet, sequoia_openpgp::Packet::Signature(_)) {
+            self.signature_packets += 1;
+            if self.signature_packets > MAX_SIGNATURES {
+                return Err(anyhow::anyhow!(
+                    "this message carries more than {MAX_SIGNATURES} signatures, more than rpgp will verify"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn get_certs(&mut self, ids: &[KeyHandle]) -> anyhow::Result<Vec<Cert>> {
         // Every certificate that carries the issuer key, not the one
         // [`Store::lookup`] would single out. An issuer names the key that
@@ -669,14 +726,24 @@ impl VerificationHelper for Helper<'_> {
         // a MissingKey verification error in `check`, which is a better
         // message than aborting the whole read.
         let mut certs: Vec<Cert> = Vec::new();
+        let mut seen_fps: HashSet<Fingerprint> = HashSet::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
         for id in ids {
-            for cert in self.store.lookup_all(&id.to_string()).unwrap_or_default() {
+            let key = id.to_string();
+            if seen_ids.contains(&key) {
+                continue;
+            }
+            if seen_ids.len() >= MAX_VERIFICATION_ISSUERS {
+                break;
+            }
+            for cert in self.store.lookup_all(&key).unwrap_or_default() {
                 // Deduplicated across the whole list rather than per issuer:
                 // two issuers in one message can pull in the same certificate.
-                if !certs.iter().any(|c| c.fingerprint() == cert.fingerprint()) {
+                if seen_fps.insert(cert.fingerprint()) {
                     certs.push(cert);
                 }
             }
+            seen_ids.insert(key);
         }
         Ok(certs)
     }
@@ -880,6 +947,67 @@ impl Argon2Budget {
     }
 }
 
+/// Whole-message ceiling on Iterated+Salted S2K hashing work across all
+/// SKESK packets, candidate passwords, and nested encryption containers.
+///
+/// Sixteen maximum-count derivations (`16 * 0x3e00000` ≈ 1 GiB of hashing),
+/// generously covering legitimate multi-password and nested messages while
+/// preventing nested containers from amplifying Iterated-S2K work into a
+/// multi-minute stall.
+const MAX_ITERATED_TOTAL_BYTES: u64 = 16 * 0x03e0_0000;
+
+/// Whole-message ceiling on Iterated+Salted S2K derivation attempts across all
+/// SKESK packets, candidate passwords, and nested encryption containers.
+const MAX_ITERATED_ATTEMPTS: usize = 256;
+
+/// Charges every Iterated+Salted SKESK derivation across nested encryption
+/// containers against a single whole-message budget on [`Helper`].
+struct IteratedBudget {
+    remaining_bytes: u64,
+    remaining_attempts: usize,
+}
+
+impl IteratedBudget {
+    fn new() -> Self {
+        IteratedBudget {
+            remaining_bytes: MAX_ITERATED_TOTAL_BYTES,
+            remaining_attempts: MAX_ITERATED_ATTEMPTS,
+        }
+    }
+
+    fn charge(&mut self, skesk: &SKESK) -> anyhow::Result<()> {
+        let s2k = match skesk {
+            SKESK::V4(s) => s.s2k(),
+            SKESK::V6(s) => s.s2k(),
+            _ => return Ok(()),
+        };
+        self.charge_s2k(s2k)
+    }
+
+    fn charge_s2k(&mut self, s2k: &S2K) -> anyhow::Result<()> {
+        let &S2K::Iterated { hash_bytes, .. } = s2k else {
+            return Ok(());
+        };
+        let Some(left_attempts) = self.remaining_attempts.checked_sub(1) else {
+            return Err(anyhow::anyhow!(
+                "this message's password hashing asks for more attempts in total than rpgp will \
+                 spend on one message — the password was not tried against the packets that \
+                 asked for it"
+            ));
+        };
+        let Some(left_bytes) = self.remaining_bytes.checked_sub(u64::from(hash_bytes)) else {
+            return Err(anyhow::anyhow!(
+                "this message's password hashing asks for more work in total than rpgp will \
+                 spend on one message — the password was not tried against the packets that \
+                 asked for it"
+            ));
+        };
+        self.remaining_attempts = left_attempts;
+        self.remaining_bytes = left_bytes;
+        Ok(())
+    }
+}
+
 impl DecryptionHelper for Helper<'_> {
     /// Open the message, and answer with the certificate whose key did, or
     /// with `None` where a password did.
@@ -943,14 +1071,10 @@ impl DecryptionHelper for Helper<'_> {
         // Nor does it bound them once per message. Sequoia calls this method
         // for every encryption container it descends into, against every
         // session-key packet accumulated so far, and descends up to sixteen
-        // levels, so 256 packets placed ahead of sixteen nested containers are
-        // tried sixteen times over. What the two caps together leave is
-        // therefore 4096 iterated-SHA-256 derivations per candidate password —
-        // each one capped by its own encoding at 0x3e00000 bytes of hashing,
-        // about 350 ms on the machine sequoia benchmarks against, so something
-        // like twenty-five minutes per candidate. That is arithmetic from the
-        // two ceilings rather than a measurement, and it is a residual this cap
-        // does not close, not the "seconds" this comment used to claim.
+        // levels. On the symmetric path, [`Argon2Budget`] and
+        // [`IteratedBudget`] on [`Helper`] enforce whole-message ceilings
+        // across all nested containers and candidate passwords so nested
+        // containers cannot multiply S2K derivations 16×.
         //
         // The gpg-agent path at the end is bounded by the same cap and no
         // better. Each of its attempts is a private-key operation in the
@@ -1152,6 +1276,10 @@ impl DecryptionHelper for Helper<'_> {
                         too_expensive.get_or_insert(price);
                         continue;
                     }
+                    if let Err(price) = self.iterated.charge(skesk) {
+                        too_expensive.get_or_insert(price);
+                        continue;
+                    }
                     if let Ok((algo, session_key)) =
                         skesk.decrypt_with_policy(&password, &skesk_policy)
                         && decrypt(algo, &session_key)
@@ -1349,68 +1477,113 @@ pub enum InputKind {
     NotOpenPgp,
 }
 
+/// Comfortably past any armor header or first binary packet header, while
+/// staying small enough to peek before streaming.
+const CLASSIFY_PREFIX_BYTES: u64 = 64 * 1024;
+
 /// [`classify`] for a file, reading only as much of it as the answer needs.
 ///
-/// The armor check looks at the first kilobyte and the binary check at the
-/// first packet's header, so a prefix decides it. The caller used to read the
-/// whole file to ask this question — on the UI thread, from a file dialog,
-/// where picking a multi-gigabyte archive meant reading a multi-gigabyte
-/// archive before the window could repaint.
+/// Reads up to [`CLASSIFY_PREFIX_BYTES`] rather than the whole file, so
+/// picking a multi-gigabyte archive never reads the whole archive just to
+/// classify it.
 pub fn classify_file(path: &Path) -> InputKind {
-    /// Comfortably past the kilobyte of armor header and any first-packet
-    /// header, while still being a read that cannot hurt.
-    const ENOUGH: u64 = 64 * 1024;
-
     let Ok(file) = fs::File::open(path) else {
         return InputKind::NotOpenPgp;
     };
     let mut head = Vec::new();
-    if std::io::Read::read_to_end(&mut std::io::Read::take(file, ENOUGH), &mut head).is_err() {
+    if std::io::Read::read_to_end(
+        &mut std::io::Read::take(file, CLASSIFY_PREFIX_BYTES),
+        &mut head,
+    )
+    .is_err()
+    {
         return InputKind::NotOpenPgp;
     }
     classify(&head)
 }
 
+/// Trim trailing RFC 9580 armor-line whitespace (`SP`, `HTAB`, `CR`), leaving
+/// any leading whitespace intact so indented lines inside prose or cleartext
+/// bodies never match an armor header.
+fn trim_trailing_armor_ws(mut line: &[u8]) -> &[u8] {
+    while let Some(&last) = line.last() {
+        if matches!(last, b' ' | b'\t' | b'\r') {
+            line = &line[..line.len() - 1];
+        } else {
+            break;
+        }
+    }
+    line
+}
+
+/// Classify `data` if it begins with a raw binary OpenPGP packet (without
+/// dearmoring). Returns `None` if `data` does not parse as a binary packet.
+fn classify_binary(data: &[u8]) -> Option<InputKind> {
+    // Every binary OpenPGP packet begins with a CTB whose high bit is set.
+    if data.first().is_none_or(|&b| b & 0x80 == 0) {
+        return None;
+    }
+    use sequoia_openpgp::Packet;
+    use sequoia_openpgp::parse::{Dearmor, PacketParserBuilder, PacketParserResult};
+    let pp = PacketParserBuilder::from_bytes(data)
+        .and_then(|b| b.dearmor(Dearmor::Disabled).build())
+        .ok()?;
+    let PacketParserResult::Some(pp) = pp else {
+        return None;
+    };
+    match pp.packet {
+        Packet::Signature(_) => Some(InputKind::DetachedSignature),
+        Packet::PKESK(_)
+        | Packet::SKESK(_)
+        | Packet::SEIP(_)
+        | Packet::OnePassSig(_)
+        | Packet::CompressedData(_)
+        | Packet::Literal(_)
+        | Packet::Marker(_) => Some(InputKind::Message),
+        Packet::Unknown(_) => None,
+        _ => Some(InputKind::NotOpenPgp),
+    }
+}
+
+/// First anchored RFC 9580 `-----BEGIN PGP ...-----` line in `data`.
+fn first_armor_header(data: &[u8]) -> Option<&[u8]> {
+    let data = data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(data);
+    data.split(|&b| b == b'\n')
+        .map(trim_trailing_armor_ws)
+        .find(|line| line.starts_with(b"-----BEGIN PGP ") && line.ends_with(b"-----"))
+}
+
+/// Whether `data` begins as an RFC 9580 cleartext-signed message rather than
+/// binary OpenPGP or an armored `PGP MESSAGE`.
+fn is_cleartext_signed_bytes(data: &[u8]) -> bool {
+    if classify_binary(data).is_some() {
+        return false;
+    }
+    let data = data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(data);
+    first_armor_header(data) == Some(b"-----BEGIN PGP SIGNED MESSAGE-----")
+        && !data
+            .split(|&b| b == b'\n')
+            .any(|line| trim_trailing_armor_ws(line) == b"-----BEGIN PGP MESSAGE-----")
+}
+
 /// Decide what `data` is, so the UI knows whether to ask for a second file.
 pub fn classify(data: &[u8]) -> InputKind {
-    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-        haystack
-            .windows(needle.len())
-            .any(|window| window == needle)
+    // Check binary OpenPGP packets first (with dearmoring disabled) so a
+    // binary literal or compressed packet whose payload happens to contain an
+    // armor header string is not misclassified as a detached signature.
+    if let Some(kind) = classify_binary(data) {
+        return kind;
     }
 
-    // Armored input says what it is in the header line. Check bytes rather
-    // than decoding: the file may be binary, and a UTF-8 error here would
-    // wrongly rule out an armored file whose tail is not valid UTF-8.
-    let head = &data[..data.len().min(1024)];
-    // Cleartext first: a cleartext-signed message contains *both* markers —
-    // its own header and the signature block that follows the text — so
-    // testing for the signature first misreads it as a detached signature and
-    // sends the reader off looking for a file that does not exist.
-    if contains(head, b"-----BEGIN PGP SIGNED MESSAGE-----") {
-        return InputKind::Message;
-    }
-    if contains(head, b"-----BEGIN PGP SIGNATURE-----") {
-        return InputKind::DetachedSignature;
-    }
-    if contains(head, b"-----BEGIN PGP MESSAGE-----") {
-        return InputKind::Message;
-    }
-
-    // Binary: the first packet is enough to tell the two apart.
-    use sequoia_openpgp::Packet;
-    use sequoia_openpgp::parse::{PacketParser, PacketParserResult};
-    match PacketParser::from_bytes(data) {
-        Ok(PacketParserResult::Some(pp)) => match pp.packet {
-            Packet::Signature(_) => InputKind::DetachedSignature,
-            Packet::PKESK(_)
-            | Packet::SKESK(_)
-            | Packet::SEIP(_)
-            | Packet::OnePassSig(_)
-            | Packet::CompressedData(_)
-            | Packet::Literal(_) => InputKind::Message,
-            _ => InputKind::NotOpenPgp,
-        },
+    // Armored input declares its kind on a column-0 RFC 9580 header line.
+    // Scan the whole buffer provided rather than stopping at 1 KiB, and anchor
+    // to line starts so prose or comment lines mentioning armor headers do not
+    // misclassify.
+    match first_armor_header(data) {
+        Some(b"-----BEGIN PGP SIGNED MESSAGE-----" | b"-----BEGIN PGP MESSAGE-----") => {
+            InputKind::Message
+        }
+        Some(b"-----BEGIN PGP SIGNATURE-----") => InputKind::DetachedSignature,
         _ => InputKind::NotOpenPgp,
     }
 }
@@ -5103,5 +5276,122 @@ mod tests {
             "separate transport and storage subkeys must both be yielded once: {sep_fps:?}"
         );
         assert_ne!(sep_fps[0], sep_fps[1]);
+    }
+
+    #[test]
+    fn decrypt_file_verifies_cleartext_signed_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("certs.d"), dir.path().join("secrets")).unwrap();
+        let alice = generate(&KeyGenRequest::new("Alice <alice@example.org>"))
+            .unwrap()
+            .cert;
+        store.insert_secret(&alice).unwrap();
+
+        let mut signed = Vec::new();
+        sign_cleartext(&alice, None, b"cleartext line\n", &mut signed).unwrap();
+        let input = dir.path().join("message.txt.asc");
+        let output = dir.path().join("message.txt");
+        fs::write(&input, &signed).unwrap();
+
+        let result = decrypt_file(&store, &input, &[], &output, Existing::Refuse)
+            .expect("decrypt_file must verify cleartext-signed files");
+        assert!(!result.encrypted);
+        assert!(result.all_good());
+        assert_eq!(result.signatures.len(), 1);
+        assert_eq!(
+            fs::read_to_string(&output).unwrap().trim(),
+            "cleartext line"
+        );
+    }
+
+    #[test]
+    fn classify_anchors_armor_headers_and_handles_binary_packets() {
+        // Indented or inline prose mentioning a signature header is not a detached sig.
+        assert_eq!(
+            classify(b"Note: look for -----BEGIN PGP SIGNATURE----- in email\n"),
+            InputKind::NotOpenPgp
+        );
+        assert_eq!(
+            classify(b"    -----BEGIN PGP SIGNATURE-----\n"),
+            InputKind::NotOpenPgp
+        );
+
+        // Armor header after >1 KiB of preamble is still recognized within the buffer.
+        let mut padded = vec![b'a'; 2048];
+        padded.extend_from_slice(b"\n-----BEGIN PGP SIGNATURE-----\n");
+        assert_eq!(classify(&padded), InputKind::DetachedSignature);
+
+        // A binary OpenPGP literal packet whose payload contains a signature header
+        // line must still classify as Message, not DetachedSignature.
+        let mut binary_literal = Vec::new();
+        {
+            let msg = Message::new(&mut binary_literal);
+            let mut literal = LiteralWriter::new(msg).build().unwrap();
+            literal
+                .write_all(b"\n-----BEGIN PGP SIGNATURE-----\nbody\n")
+                .unwrap();
+            literal.finalize().unwrap();
+        }
+        assert_eq!(classify(&binary_literal), InputKind::Message);
+    }
+
+    #[test]
+    fn iterated_budget_caps_whole_message_work_and_attempts() {
+        let mut budget = IteratedBudget::new();
+        let max_iter = S2K::Iterated {
+            hash: sequoia_openpgp::types::HashAlgorithm::SHA256,
+            salt: [0x11; 8],
+            hash_bytes: 0x03e0_0000,
+        };
+        for _ in 0..16 {
+            budget
+                .charge_s2k(&max_iter)
+                .expect("within 16 max-count budget");
+        }
+        assert!(
+            budget.charge_s2k(&max_iter).is_err(),
+            "17th max-count Iterated S2K must exceed whole-message byte budget"
+        );
+
+        let mut attempts_budget = IteratedBudget::new();
+        let tiny_iter = S2K::Iterated {
+            hash: sequoia_openpgp::types::HashAlgorithm::SHA256,
+            salt: [0x22; 8],
+            hash_bytes: 1024,
+        };
+        for _ in 0..MAX_ITERATED_ATTEMPTS {
+            attempts_budget
+                .charge_s2k(&tiny_iter)
+                .expect("within attempt ceiling");
+        }
+        assert!(
+            attempts_budget.charge_s2k(&tiny_iter).is_err(),
+            "exceeding MAX_ITERATED_ATTEMPTS must fail"
+        );
+    }
+
+    #[test]
+    fn verification_rejects_signature_flood_past_max_signatures() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("certs.d"), dir.path().join("secrets")).unwrap();
+        let alice = generate(&KeyGenRequest::new("Alice <alice@example.org>"))
+            .unwrap()
+            .cert;
+        store.insert(&alice).unwrap();
+
+        let mut sig = Vec::new();
+        sign_detached(&alice, None, b"hello", &mut sig).unwrap();
+        let mut flood = Vec::new();
+        let parsed = sequoia_openpgp::Packet::from_bytes(&sig).unwrap();
+        for _ in 0..=MAX_SIGNATURES {
+            sequoia_openpgp::serialize::Serialize::serialize(&parsed, &mut flood).unwrap();
+        }
+
+        let err = verify_detached(&store, &flood, b"hello")
+            .expect_err("signature flood past MAX_SIGNATURES must be rejected");
+        assert!(
+            err.to_string().contains("more than"),
+            "unexpected error: {err}"
+        );
     }
 }

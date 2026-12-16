@@ -68,6 +68,11 @@
             done
             install -Dm644 crates/rpgp-gui/desktop/app.rpgp.rPGP.svg \
               $out/share/icons/hicolor/scalable/apps/app.rpgp.rPGP.svg
+            install -Dm644 LICENSE $out/share/licenses/rpgp/LICENSE
+            install -Dm644 crates/rpgp-gui/ui/fonts/LICENSE \
+              $out/share/licenses/rpgp/LICENSE-FONTS
+            install -Dm644 crates/rpgp-gui/ui/icons/LICENSE \
+              $out/share/licenses/rpgp/LICENSE-ICONS
           '';
 
           postFixup = ''

@@ -338,9 +338,9 @@ impl Store {
             // public certificate then stays, as above, and the next open tries
             // the leftover again.
             if let Some(target) = path.file_name().and_then(|name| name.to_str()) {
-                for leftover in
-                    read_staging_files(&self.secrets_dir, |name| is_staging_for(name, target))?
-                {
+                for leftover in read_staging_files(&self.secrets_dir, |name| {
+                    is_staging_for(name, target) || is_unreadable_backup_for(name, target)
+                })? {
                     remove_if_present(&leftover)?;
                 }
             }
@@ -562,12 +562,18 @@ impl Store {
         if !cert.is_tsk() {
             return Err(Error::invalid("certificate carries no secret key material"));
         }
+        let sanitized = sanitize_incoming_secret(cert)?;
+        if !sanitized.is_tsk() {
+            return Err(Error::invalid(
+                "certificate carries no valid secret key material",
+            ));
+        }
         let held = self.lock()?;
-        let fingerprint = cert.fingerprint().to_hex();
+        let fingerprint = sanitized.fingerprint().to_hex();
         if !self.has_secret(&fingerprint) {
             self.mark_imported_secret(&held, &fingerprint)?;
         }
-        let merged = self.write_secret(&held, cert)?;
+        let merged = self.write_secret(&held, &sanitized)?;
         drop(held);
         self.insert_public_half(&merged)
     }
@@ -710,9 +716,13 @@ impl Store {
                 // again.
                 Err(_) => listed,
             };
-            // Resolved eagerly, so an unparseable certificate still fails the
-            // whole call here rather than surfacing later as a panic in Deref.
-            lazy.to_cert()?;
+            // Resolved eagerly so an unparseable certificate in a shared
+            // cert-d directory is skipped here (matching `secret_certs` and
+            // `lookup_all`) rather than aborting the whole listing or
+            // surfacing later as a panic in Deref.
+            if lazy.to_cert().is_err() {
+                continue;
+            }
             out.push(CertRef(lazy));
         }
         Ok(out)
@@ -935,23 +945,46 @@ impl Store {
                 match Cert::from_bytes(&bytes) {
                     Ok(existing) => merge_secret(existing, cert)?,
                     Err(_) => {
+                        let sanitized = sanitize_incoming_secret(cert)?;
+                        if !sanitized.is_tsk() {
+                            return Err(Error::invalid(
+                                "certificate carries no valid secret key material",
+                            ));
+                        }
                         let mut aside = path.clone();
                         aside.as_mut_os_string().push(".unreadable");
                         for n in 1..1000 {
-                            if !aside.exists() {
+                            if !aside.exists() && fs::symlink_metadata(&aside).is_err() {
                                 break;
                             }
                             aside = path.clone();
                             aside.as_mut_os_string().push(format!(".unreadable.{n}"));
                         }
+                        if aside.exists() || fs::symlink_metadata(&aside).is_ok() {
+                            return Err(Error::io(
+                                format!("moving unreadable {} aside", path.display()),
+                                io::Error::new(
+                                    io::ErrorKind::AlreadyExists,
+                                    "too many unreadable secret key backups",
+                                ),
+                            ));
+                        }
                         fs::rename(&path, &aside).map_err(|e| {
                             Error::io(format!("moving unreadable {} aside", path.display()), e)
                         })?;
-                        cert.clone()
+                        sanitized
                     }
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => cert.clone(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let sanitized = sanitize_incoming_secret(cert)?;
+                if !sanitized.is_tsk() {
+                    return Err(Error::invalid(
+                        "certificate carries no valid secret key material",
+                    ));
+                }
+                sanitized
+            }
             Err(e) => return Err(Error::io(format!("reading {}", path.display()), e)),
         };
 
@@ -1251,12 +1284,21 @@ impl Store {
                 skipped += 1;
                 continue;
             };
-            let stored = if cert.is_tsk() {
-                // insert_imported_secret, not insert_secret: a secret key that
-                // arrived in a file is not thereby one the user trusts.
-                self.insert_imported_secret(&cert)
+            let (cert, stored) = if cert.is_tsk() {
+                let sanitized =
+                    sanitize_incoming_secret(&cert).map_err(|e| stopped_after(&imported, e))?;
+                if sanitized.is_tsk() {
+                    // insert_imported_secret, not insert_secret: a secret key that
+                    // arrived in a file is not thereby one the user trusts.
+                    let res = self.insert_imported_secret(&sanitized);
+                    (sanitized, res)
+                } else {
+                    let res = self.insert(&sanitized);
+                    (sanitized, res)
+                }
             } else {
-                self.insert(&cert)
+                let res = self.insert(&cert);
+                (cert, res)
             };
             stored.map_err(|e| stopped_after(&imported, e))?;
             imported.push(cert);
@@ -1365,6 +1407,24 @@ impl Store {
 /// and nothing but secrets is taken out of them, so there should be nothing
 /// left to reject; and an error here stops the write and leaves the stored
 /// file exactly as it was, which is the direction to fail in.
+/// Strip incoming unencrypted secret-key packets whose material does not belong
+/// to their public key (for algorithms and curves this build supports).
+fn sanitize_incoming_secret(incoming: &Cert) -> Result<Cert> {
+    Ok(Cert::from_packets(
+        incoming
+            .clone()
+            .into_tsk()
+            .set_filter(|key| match key.secret() {
+                sequoia_openpgp::packet::key::SecretKeyMaterial::Unencrypted(unencrypted) => {
+                    !crate::secret::key_is_supported(key)
+                        || crate::secret::belongs_to(key, unencrypted)
+                }
+                _ => true,
+            })
+            .into_packets(),
+    )?)
+}
+
 fn merge_secret(existing: Cert, incoming: &Cert) -> Result<Cert> {
     // Keyed by fingerprint rather than by role, so a key bound as both the
     // primary and a subkey is one entry. `keys()` walks the primary and every
@@ -1374,7 +1434,7 @@ fn merge_secret(existing: Cert, incoming: &Cert) -> Result<Cert> {
     let mut held_any = BTreeSet::new();
     for key in existing.keys().secret() {
         let fp = key.key().fingerprint();
-        if crate::secret::is_usable(key.key().secret()) {
+        if crate::secret::is_usable_key(key.key()) {
             held_usable.insert(fp.clone());
         }
         held_any.insert(fp);
@@ -1395,7 +1455,8 @@ fn merge_secret(existing: Cert, incoming: &Cert) -> Result<Cert> {
                 }
                 match key.secret() {
                     sequoia_openpgp::packet::key::SecretKeyMaterial::Unencrypted(unencrypted) => {
-                        !key.pk_algo().is_supported() || crate::secret::belongs_to(key, unencrypted)
+                        !crate::secret::key_is_supported(key)
+                            || crate::secret::belongs_to(key, unencrypted)
                     }
                     other => crate::secret::is_usable(other) || !held_any.contains(&fp),
                 }
@@ -1610,6 +1671,19 @@ fn staging_files(dir: &Path, is_staging: impl Fn(&str) -> bool) -> Vec<PathBuf> 
 fn is_staging_for(name: &str, target: &str) -> bool {
     name.strip_prefix(target)
         .is_some_and(|rest| rest.starts_with('.') && rest.ends_with(".tmp"))
+}
+
+/// Whether `name` is an `.unreadable` or `.unreadable.<N>` backup file created
+/// when [`Store::write_secret`] moved an unparseable copy of `target` aside.
+fn is_unreadable_backup_for(name: &str, target: &str) -> bool {
+    let Some(rest) = name.strip_prefix(target) else {
+        return false;
+    };
+    if rest == ".unreadable" {
+        return true;
+    }
+    rest.strip_prefix(".unreadable.")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// The bookkeeping lists kept beside the secrets directory.
@@ -6251,5 +6325,120 @@ mod tests {
             crate::secret::keypair(primary, password)
                 .expect("stored primary key must remain usable after forged import");
         }
+    }
+
+    #[test]
+    fn first_write_and_import_reject_forged_unencrypted_secret_packets() {
+        let (dir, store) = scratch();
+        let alice = crate::keygen::generate(&crate::keygen::KeyGenRequest::new(
+            "Alice <alice@example.org>",
+        ))
+        .unwrap()
+        .cert;
+        let bob =
+            crate::keygen::generate(&crate::keygen::KeyGenRequest::new("Bob <bob@example.org>"))
+                .unwrap()
+                .cert;
+        let bogus_secret = bob
+            .primary_key()
+            .key()
+            .clone()
+            .parts_into_secret()
+            .unwrap()
+            .secret()
+            .clone();
+        let forged = with_stubs(&alice, &bogus_secret, |_| true);
+        let fp = alice.fingerprint().to_hex();
+
+        assert!(
+            store.insert_secret(&forged).is_err(),
+            "insert_secret must refuse a TSK carrying only forged unencrypted secret MPIs"
+        );
+        assert!(!store.has_secret(&fp));
+        assert!(
+            store.insert_imported_secret(&forged).is_err(),
+            "insert_imported_secret must refuse forged unencrypted secret MPIs"
+        );
+        assert!(!store.has_secret(&fp));
+        assert!(store.imported_secrets().unwrap().is_empty());
+
+        let bundle = dir.path().join("forged-first.pgp");
+        let mut bytes = Vec::new();
+        forged.as_tsk().serialize(&mut bytes).unwrap();
+        fs::write(&bundle, &bytes).unwrap();
+        let imported = store.import_file(&bundle).unwrap();
+        assert_eq!(imported.len(), 1);
+        assert!(!imported[0].is_tsk());
+        assert!(!store.has_secret(&fp));
+        assert!(store.lookup(&fp).is_ok());
+    }
+
+    #[test]
+    fn write_secret_does_not_overwrite_existing_unreadable_999_and_delete_cleans_backups() {
+        let (_dir, store) = scratch();
+        let alice = crate::keygen::generate(&crate::keygen::KeyGenRequest::new(
+            "Alice <alice@example.org>",
+        ))
+        .unwrap()
+        .cert;
+        let fp = alice.fingerprint().to_hex();
+        let path = store.secret_path(&fp);
+
+        // Corrupt primary secret file and occupy .unreadable and .unreadable.1..=999.
+        fs::write(&path, b"not openpgp").unwrap();
+        let mut base = path.clone();
+        base.as_mut_os_string().push(".unreadable");
+        fs::write(&base, b"backup 0").unwrap();
+        for n in 1..1000 {
+            let mut slot = path.clone();
+            slot.as_mut_os_string().push(format!(".unreadable.{n}"));
+            fs::write(&slot, format!("backup {n}")).unwrap();
+        }
+        let mut last = path.clone();
+        last.as_mut_os_string().push(".unreadable.999");
+
+        let err = store
+            .insert_secret(&alice)
+            .expect_err("must fail instead of overwriting .unreadable.999");
+        assert!(
+            matches!(err, Error::Io { ref source, .. } if source.kind() == io::ErrorKind::AlreadyExists),
+            "expected AlreadyExists error, got {err:?}"
+        );
+        assert_eq!(fs::read_to_string(&last).unwrap(), "backup 999");
+
+        // Deleting with secret_too = true must remove all .unreadable backups too.
+        store.delete(&fp, true).unwrap();
+        assert!(!path.exists());
+        assert!(!base.exists());
+        assert!(!last.exists());
+    }
+
+    #[test]
+    fn certs_skips_malformed_files_in_shared_cert_d() {
+        let (dir, store) = scratch();
+        let alice = crate::keygen::generate(&crate::keygen::KeyGenRequest::new(
+            "Alice <alice@example.org>",
+        ))
+        .unwrap()
+        .cert;
+        store.insert(&alice).unwrap();
+
+        // Plant a corrupt certificate file inside pgp.cert.d where another tool
+        // might have left one.
+        let corrupt_dir = dir.path().join("certs.d").join("aa");
+        fs::create_dir_all(&corrupt_dir).unwrap();
+        fs::write(
+            corrupt_dir.join("00000000000000000000000000000000000000"),
+            b"definitely not an openpgp cert",
+        )
+        .unwrap();
+
+        let certs = store
+            .reopen()
+            .unwrap()
+            .certs()
+            .expect("Store::certs must tolerate malformed files in shared cert-d");
+        assert_eq!(certs.len(), 1);
+        assert_eq!(certs[0].fingerprint(), alice.fingerprint());
     }
 }

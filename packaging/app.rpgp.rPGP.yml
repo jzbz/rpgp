@@ -110,6 +110,12 @@ modules:
         /app/share/icons/hicolor/256x256/apps/app.rpgp.rPGP.png
       - install -Dm644 crates/rpgp-gui/desktop/app.rpgp.rPGP.svg
         /app/share/icons/hicolor/scalable/apps/app.rpgp.rPGP.svg
+      - install -Dm644 LICENSE
+        /app/share/licenses/app.rpgp.rPGP/LICENSE
+      - install -Dm644 crates/rpgp-gui/ui/fonts/LICENSE
+        /app/share/licenses/app.rpgp.rPGP/LICENSE-FONTS
+      - install -Dm644 crates/rpgp-gui/ui/icons/LICENSE
+        /app/share/licenses/app.rpgp.rPGP/LICENSE-ICONS
     sources:
       - type: git
         url: https://github.com/jzbz/rpgp.git

@@ -38,7 +38,7 @@ closed.
 
 ## How it is built
 
-The windows job of `.github/workflows/release.yml` downloads Inno Setup 7.1.0
+The windows job of `.github/workflows/release.yml` downloads Inno Setup 7.1.1
 (x64) from jrsoftware's GitHub release, checks it against a pinned SHA-256, and
 compiles this script twice: once from the staged exe, and once from a copy of it
 at another path and under another name, into another directory. The two outputs
@@ -58,7 +58,7 @@ nothing else can be checked on Windows, by rebuilding it or installing it, and
 the payload alone from Linux.
 
 Rebuild it. With the bare exe from the release, this script from the release's
-tag, and the same Inno Setup, 7.1.0's x64 edition, from the repository root:
+tag, and the same Inno Setup, 7.1.1's x64 edition, from the repository root:
 
     ISCC.exe --define=AppVersion=0.1.4 --define=SourceExe=C:\full\path\to\rpgp-v0.1.4-x86_64.exe --output-dir=C:\scratch packaging\windows\rpgp.iss
     certutil -hashfile C:\scratch\rpgp-v0.1.4-x86_64-setup.exe SHA256

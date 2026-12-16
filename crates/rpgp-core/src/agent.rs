@@ -94,7 +94,7 @@ thread_local! {
 }
 
 /// A secret key the agent can use on our behalf.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentKey {
     /// GnuPG's identifier for the key. Not an OpenPGP fingerprint: it is a
     /// hash of the public key parameters, and is how the agent is addressed.
@@ -121,7 +121,7 @@ impl AgentKey {
 /// offered as a certifier and every certification failed for want of the
 /// primary; and one whose primary the agent held, but none of its signing
 /// keys, was never offered at all.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AgentHolds {
     /// The key signing asks for: a live signing key, one on a card before one
     /// in the agent's own store. See [`signer_for`].
