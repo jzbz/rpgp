@@ -49,51 +49,82 @@ fn run_bounded(command: &mut Command, timeout: Duration) -> std::io::Result<Outp
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command.spawn()?;
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
 
-    let read_capped = |stream: Option<std::process::ChildStdout>| {
-        std::thread::spawn(move || -> std::io::Result<(Vec<u8>, bool)> {
-            let mut buf = Vec::new();
-            if let Some(s) = stream {
-                s.take((MAX_SUBPROCESS_OUTPUT + 1) as u64)
-                    .read_to_end(&mut buf)?;
-            }
-            let overflowed = buf.len() > MAX_SUBPROCESS_OUTPUT;
-            if overflowed {
-                buf.truncate(MAX_SUBPROCESS_OUTPUT);
-            }
-            Ok((buf, overflowed))
-        })
-    };
-    let read_capped_err = |stream: Option<std::process::ChildStderr>| {
-        std::thread::spawn(move || -> std::io::Result<(Vec<u8>, bool)> {
-            let mut buf = Vec::new();
-            if let Some(s) = stream {
-                s.take((MAX_SUBPROCESS_OUTPUT + 1) as u64)
-                    .read_to_end(&mut buf)?;
-            }
-            let overflowed = buf.len() > MAX_SUBPROCESS_OUTPUT;
-            if overflowed {
-                buf.truncate(MAX_SUBPROCESS_OUTPUT);
-            }
-            Ok((buf, overflowed))
-        })
-    };
+    let (out_tx, out_rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let res = match stdout {
+            Some(s) => s
+                .take((MAX_SUBPROCESS_OUTPUT + 1) as u64)
+                .read_to_end(&mut buf)
+                .map(|_| {
+                    let overflowed = buf.len() > MAX_SUBPROCESS_OUTPUT;
+                    if overflowed {
+                        buf.truncate(MAX_SUBPROCESS_OUTPUT);
+                    }
+                    (buf, overflowed)
+                }),
+            None => Ok((buf, false)),
+        };
+        let _ = out_tx.send(res);
+    });
 
-    let out_handle = read_capped(stdout.take());
-    let err_handle = read_capped_err(stderr.take());
+    let (err_tx, err_rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let res = match stderr {
+            Some(s) => s
+                .take((MAX_SUBPROCESS_OUTPUT + 1) as u64)
+                .read_to_end(&mut buf)
+                .map(|_| {
+                    let overflowed = buf.len() > MAX_SUBPROCESS_OUTPUT;
+                    if overflowed {
+                        buf.truncate(MAX_SUBPROCESS_OUTPUT);
+                    }
+                    (buf, overflowed)
+                }),
+            None => Ok((buf, false)),
+        };
+        let _ = err_tx.send(res);
+    });
 
     let deadline = Instant::now() + timeout;
+    let mut out_done: Option<std::io::Result<(Vec<u8>, bool)>> = None;
+    let mut err_done: Option<std::io::Result<(Vec<u8>, bool)>> = None;
+
     let status = loop {
+        if out_done.is_none()
+            && let Ok(res) = out_rx.try_recv()
+        {
+            if matches!(&res, Ok((_, true))) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(std::io::Error::other("subprocess output exceeded limit"));
+            }
+            out_done = Some(res);
+        }
+        if err_done.is_none()
+            && let Ok(res) = err_rx.try_recv()
+        {
+            if matches!(&res, Ok((_, true))) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(std::io::Error::other("subprocess output exceeded limit"));
+            }
+            err_done = Some(res);
+        }
         if let Some(status) = child.try_wait()? {
             break status;
         }
         if Instant::now() >= deadline {
+            // Do not join the reader threads on timeout: a grandchild process
+            // (for example, `dash -c "sleep 30"` or a daemon that inherited
+            // stdout/stderr) can keep the pipe write end open after the direct
+            // child is killed, which would block `join()` past the deadline.
             let _ = child.kill();
             let _ = child.wait();
-            let _ = out_handle.join();
-            let _ = err_handle.join();
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "subprocess did not exit in time",
@@ -102,12 +133,28 @@ fn run_bounded(command: &mut Command, timeout: Duration) -> std::io::Result<Outp
         std::thread::sleep(Duration::from_millis(10));
     };
 
-    let (stdout, out_overflowed) = out_handle
-        .join()
-        .map_err(|_| std::io::Error::other("stdout reader panicked"))??;
-    let (stderr, err_overflowed) = err_handle
-        .join()
-        .map_err(|_| std::io::Error::other("stderr reader panicked"))??;
+    let finish_pipe = |done: Option<std::io::Result<(Vec<u8>, bool)>>,
+                       rx: std::sync::mpsc::Receiver<std::io::Result<(Vec<u8>, bool)>>,
+                       name: &str|
+     -> std::io::Result<(Vec<u8>, bool)> {
+        if let Some(res) = done {
+            return res;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(remaining) {
+            Ok(res) => res,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("subprocess {name} stayed open past timeout"),
+            )),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err(std::io::Error::other(format!("{name} reader panicked")))
+            }
+        }
+    };
+
+    let (stdout, out_overflowed) = finish_pipe(out_done, out_rx, "stdout")?;
+    let (stderr, err_overflowed) = finish_pipe(err_done, err_rx, "stderr")?;
     if out_overflowed || err_overflowed {
         return Err(std::io::Error::other("subprocess output exceeded limit"));
     }
@@ -994,15 +1041,45 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn run_bounded_kills_a_hanging_subprocess_at_timeout() {
+        // Direct hanging child.
         let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-c").arg("sleep 30");
+        cmd.arg("-c").arg("exec sleep 30");
         let start = Instant::now();
         let err = run_bounded(&mut cmd, Duration::from_millis(120))
             .expect_err("hanging subprocess must time out");
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
         assert!(
-            start.elapsed() < Duration::from_secs(5),
+            start.elapsed() < Duration::from_secs(2),
             "timed out too slowly: {:?}",
+            start.elapsed()
+        );
+
+        // Subprocess that forks a grandchild inheriting stdout/stderr (as
+        // `dash -c "sleep ..."` does on Ubuntu) must still return at the
+        // deadline rather than blocking on the grandchild's pipe write end.
+        let mut forked = Command::new("/bin/sh");
+        forked.arg("-c").arg("sleep 4 & wait");
+        let start = Instant::now();
+        let err = run_bounded(&mut forked, Duration::from_millis(120))
+            .expect_err("subprocess with grandchild holding pipes must time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "grandchild held timeout open: {:?}",
+            start.elapsed()
+        );
+
+        // Even when the direct child exits immediately while a background
+        // grandchild keeps stdout open, reading the pipes must still time out.
+        let mut exited_early = Command::new("/bin/sh");
+        exited_early.arg("-c").arg("sleep 4 &");
+        let start = Instant::now();
+        let err = run_bounded(&mut exited_early, Duration::from_millis(120))
+            .expect_err("grandchild keeping stdout open after child exit must time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "grandchild held pipe drain open after child exit: {:?}",
             start.elapsed()
         );
     }
