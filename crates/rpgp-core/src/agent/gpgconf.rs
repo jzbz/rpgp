@@ -127,7 +127,7 @@ fn run_bounded(command: &mut Command, timeout: Duration) -> std::io::Result<Outp
             let _ = child.wait();
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
-                "subprocess did not exit in time",
+                "subprocess did not answer in time",
             ));
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -145,7 +145,7 @@ fn run_bounded(command: &mut Command, timeout: Duration) -> std::io::Result<Outp
             Ok(res) => res,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
-                format!("subprocess {name} stayed open past timeout"),
+                format!("subprocess {name} did not answer in time"),
             )),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 Err(std::io::Error::other(format!("{name} reader panicked")))
@@ -523,7 +523,9 @@ impl Gpgconf {
         let _ = self.run_within(&["--create-socketdir"], SUBPROCESS_TIMEOUT);
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(gnupg::Error::GPGConf("launching gpg-agent timed out".into()).into());
+            return Err(
+                gnupg::Error::GPGConf("launching gpg-agent did not answer in time".into()).into(),
+            );
         }
         self.run_within(&["--launch", "gpg-agent"], remaining)
             .map_err(|e| match e {

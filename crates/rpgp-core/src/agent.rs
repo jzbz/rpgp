@@ -182,10 +182,9 @@ fn runtime() -> Result<&'static Runtime> {
 /// is called from the reload path, and an agent that has hung, or a socket
 /// left behind by one that died, used to hang the whole application with it.
 ///
-/// Connecting is held to it whole, gpgconf included; [`reach`] says how. The
-/// bound is on the caller only: a gpgconf that never exits is left running,
-/// with the thread that waits on it, and each connection made meanwhile starts
-/// another of each.
+/// Connecting is held to it whole, gpgconf included; [`reach`] says how. Each
+/// `gpgconf` or `cygpath` subprocess is also bounded by its own wall-clock
+/// timeout and killed and reaped if it hangs.
 const ENUMERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Where the agent of one [`AgentHome`] listens, as gpgconf said, kept from
