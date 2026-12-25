@@ -46,7 +46,7 @@ pub fn set_expiry(
     password: Option<&str>,
 ) -> Result<Cert> {
     let cert = store.secret_cert(fingerprint)?;
-    let merged = store.full_cert(fingerprint)?;
+    let merged = store.full_cert_from(&cert)?;
 
     // Each signature below replaces the newest self-signature on its
     // component, and replaces nothing unless it is newer: a key's expiry is
@@ -54,11 +54,9 @@ pub fn set_expiry(
     // on a machine whose clock ran ahead, or on this one before its clock was
     // stepped back — outranked the new signatures as soon as real time passed
     // it, and the change reported here was undone, silently and for everyone
-    // the key had been published to. Sequoia's `set_expiration_time` dates what
-    // it signs by the clock and takes no time from its caller, so the only way
-    // to date these past that one is to wait for it, which
-    // [`crate::signature_time`] does within reason and refuses beyond. Ahead of
-    // `unlock_primary`, like the refusal below and for the same reasons.
+    // the key had been published to. Every binding below is explicitly dated
+    // `when`, after waiting for that moment through [`crate::signature_time`].
+    // Ahead of `unlock_primary`, like the refusal below and for the same reasons.
     //
     // Every self-signature on the key counts, not only those of the components
     // re-signed below, which are not known until `valid` is read after the
@@ -80,7 +78,7 @@ pub fn set_expiry(
 
     // The refusal is not merely tidy. Sequoia decides revocation status from
     // the newest of the primary key's self-signatures, and the direct-key
-    // signature written below is dated now, so on a soft revocation —
+    // signature written below is dated `when`, so on a soft revocation —
     // KeyRetired, which is this app's default, or KeySuperseded — it overrides
     // the revocation and the certificate reads as live again, here and for
     // everyone who refreshes it afterwards. `revoke` opens by saying there is
@@ -93,15 +91,14 @@ pub fn set_expiry(
     // handed, and folding cert-d's third-party signatures into the secret key
     // file is not this refusal's business.
     //
-    // Asked once the wait above is over, not before it. A revocation dated a
-    // moment ahead of the clock is in force only from then, and signatures
-    // dated past whatever the wait was for would override it.
+    // Evaluated at `Some(when)` rather than `None` so a clock step back during
+    // the wait cannot hide a revocation or binding already in force at `when`.
     //
     // Ahead of `unlock_primary`, which is not about prompts — it unlocks with
     // the passphrase it is given and never reaches the agent — but so that a
     // refused change unlocks no secret, and so that the owner of a revoked key
     // is told it is revoked rather than that the passphrase is wrong.
-    crate::revoke::refuse_if_revoked(&merged)?;
+    crate::revoke::refuse_if_revoked_at(&merged, Some(when))?;
 
     let policy = policy();
     let mut signer = unlock_primary(&cert, password)?;
@@ -115,7 +112,7 @@ pub fn set_expiry(
     // the retired component published back into service. See [`standing`].
     let view = standing(&cert, &merged);
     let valid = view
-        .with_policy(&policy, None)
+        .with_policy(&policy, Some(when))
         .map_err(|_| Error::invalid("this certificate is not valid under the standard policy"))?;
 
     // `SystemTime + Duration` panics on overflow, and this is a public entry
@@ -127,61 +124,24 @@ pub fn set_expiry(
     // key's own creation time and says so.
     let expiration = expires_in
         .map(|d| {
-            SystemTime::now()
-                .checked_add(d)
+            when.checked_add(d)
                 .ok_or_else(|| Error::invalid("that expiry is too far in the future"))
         })
         .transpose()?;
 
     // The primary key first: a direct-key signature plus one self-signature
-    // per user ID, which is where a primary key's expiry actually lives.
-    let mut signatures = valid
-        .primary_key()
-        .set_expiration_time(&mut signer, expiration)
-        .map_err(Error::OpenPgp)?;
+    // per live user ID, each explicitly dated `when` with its unhashed area
+    // cleared so third-party subpackets appended in transit never ride along.
+    let mut signatures = rebind_primary_expiry(&valid, &mut signer, expiration, when)?;
 
     // Then every subkey, separately. This is not optional and it is not done
-    // for us: sequoia's primary-key call touches only the primary key's own
-    // signatures, and each subkey carries its own expiry in its own binding
+    // for us: the primary-key signatures above touch only the primary key's
+    // own bindings, and each subkey carries its own expiry in its own binding
     // signature. Keys generated here give primary and subkeys the same
     // lifetime, so without this an extended certificate has a primary key
     // that lives on and signing and encryption subkeys that die on the
     // original date — the user believes they extended it and a month later
     // nobody can encrypt to them.
-    //
-    // Sequoia's call rebuilds a subkey's binding out of the old one, and for a
-    // subkey that can certify, sign or authenticate it puts a fresh
-    // countersignature in it — the primary key binding signature, or
-    // "back-sig" — which only that subkey's own secret can make. So it demands
-    // a signer for exactly those and refuses one for anything else. Testing
-    // for_signing() alone missed authentication subkeys, so every GnuPG
-    // [S][E][A] key — which is what `gpg --export-secret-keys` produces —
-    // failed the whole change with "requires subkey signer", naming a
-    // capability the subkey does not have. Keys generated here have only
-    // [S] and [E], so nothing in the tree exercised it.
-    //
-    // A *fresh* back-sig is what needs the secret, and the secret is often not
-    // here. `gpg --export-secret-keys` writes a stub in place of every subkey
-    // held on a smartcard, and a key split across machines arrives with plain
-    // public subkey packets. Such a subkey used to be skipped, which brought
-    // back, for [S], [C] and [A], the very failure encryption subkeys were
-    // fixed for — the pane showing the new date over a subkey that lapses on
-    // the old one — or, for a stub, aborted the whole change by asking for a
-    // passphrase that no passphrase answers, leaving a laptop-held primary
-    // unable to re-date anything.
-    //
-    // Neither is necessary, because the back-sig already there can be carried
-    // into the new binding: it covers the (primary, subkey) pair and nothing
-    // of the binding it travels in, so moving it does not invalidate it, and
-    // `SignatureBuilder::from` keeps it — hashed area, where sequoia puts it,
-    // or unhashed, where GnuPG does. Two things have to hold for that to be
-    // enough, and both are guaranteed by this subkey having come out of
-    // `valid`: sequoia requires a back-sig only of a binding whose flags
-    // include signing, and it refuses such a binding whose back-sig the policy
-    // rejects, so a binding the policy accepted today carries one if it needs
-    // one and the copy will be accepted again. GnuPG writes no back-sig for an
-    // [A] subkey at all, which is why the requirement must not be read off
-    // `needs_backsig`.
     //
     // Revoked subkeys are left alone: a new expiry on a revoked key is noise,
     // and for a soft revocation it is worse than noise, since the new binding
@@ -215,19 +175,29 @@ pub fn set_expiry(
             // and reusing the old back-sig would hide that.
             (true, Some(secret)) => {
                 let mut subkey_signer = crate::secret::keypair(secret, password)?;
-                signatures.extend(
-                    ka.set_expiration_time(&mut signer, Some(&mut subkey_signer), expiration)
-                        .map_err(Error::OpenPgp)?,
-                );
+                signatures.push(rebind_subkey_with_expiry(
+                    &mut signer,
+                    Some(&mut subkey_signer),
+                    cert.primary_key().key(),
+                    ka.key(),
+                    ka.binding_signature(),
+                    expiration,
+                    when,
+                )?);
             }
-            (false, _) => signatures.extend(
-                ka.set_expiration_time(&mut signer, None, expiration)
-                    .map_err(Error::OpenPgp)?,
-            ),
+            (false, _) => signatures.push(rebind_subkey_with_expiry(
+                &mut signer,
+                None,
+                cert.primary_key().key(),
+                ka.key(),
+                ka.binding_signature(),
+                expiration,
+                when,
+            )?),
         }
     }
 
-    store_both(store, cert, signatures)
+    store_both(store, &cert, signatures)
 }
 
 /// Bind a new identity to a certificate.
@@ -258,7 +228,7 @@ pub fn add_user_id(
     }
 
     let cert = store.secret_cert(fingerprint)?;
-    let merged = store.full_cert(fingerprint)?;
+    let merged = store.full_cert_from(&cert)?;
 
     let policy = policy();
     let userid = UserID::from(user_id);
@@ -394,7 +364,7 @@ pub fn add_user_id(
     // Both halves of the store are asked, and the guard sits after the wait
     // and ahead of `unlock_primary`, for the reasons set out in
     // [`set_expiry`].
-    crate::revoke::refuse_if_revoked(&merged)?;
+    crate::revoke::refuse_if_revoked_at(&merged, Some(when))?;
 
     // What a certificate says about its own primary key — the key flags, the
     // expiry, the preferred algorithms, the features — lives in the primary
@@ -423,7 +393,7 @@ pub fn add_user_id(
     // See [`standing`].
     let (template, pin) = {
         let view = standing(&cert, &merged);
-        let valid = view.with_policy(&policy, None).map_err(|_| {
+        let valid = view.with_policy(&policy, Some(when)).map_err(|_| {
             Error::invalid("this certificate is not valid under the standard policy")
         })?;
         let primary = valid.primary_userid().ok();
@@ -538,16 +508,11 @@ pub fn add_user_id(
         )?));
     }
 
-    // secret_cert is where `cert` came from, so the certificate always has a
-    // secret half here — the has_secret test that used to guard the write
-    // could not be false. What followed it rebuilt the new user ID and its
-    // binding out of `updated` and inserted them into `cert` a second time,
-    // reconstructing a certificate that had already been built one line
-    // above. insert_secret writes the public half itself, so one call does
-    // what three did.
-    let updated = cert.insert_packets(packets)?.0;
-    store.insert_secret(&updated)?;
-    Ok(updated)
+    // Commit under the store lock only while the secret key file is still
+    // present, so a concurrent delete cannot be resurrected.
+    store.update_secret_if_present(fingerprint, true, |secret| {
+        Ok(secret.insert_packets(packets)?.0)
+    })
 }
 
 /// Retract one of a certificate's own identities.
@@ -568,7 +533,7 @@ pub fn revoke_user_id(
     password: Option<&str>,
 ) -> Result<Cert> {
     let cert = store.secret_cert(fingerprint)?;
-    let merged = store.full_cert(fingerprint)?;
+    let merged = store.full_cert_from(&cert)?;
 
     // Exactly one user ID, or none. Taking the first row whose lossy rendering
     // matched retired whichever sorted first — which, since the GUI hides the
@@ -675,7 +640,7 @@ pub fn revoke_user_id(
         .set_reason_for_revocation(ReasonForRevocation::UIDRetired, message.as_bytes())?
         .build(&mut signer, &cert, &userid, None)?;
 
-    store_both(store, cert, vec![signature])
+    store_both(store, &cert, vec![signature])
 }
 
 /// Retract a single subkey, leaving the rest of the certificate intact.
@@ -694,13 +659,16 @@ pub fn revoke_subkey(
     password: Option<&str>,
 ) -> Result<Cert> {
     let cert = store.secret_cert(fingerprint)?;
-    let wanted = subkey_fingerprint.to_uppercase();
 
     let subkey = cert
         .keys()
         .subkeys()
         .map(|ka| ka.key().clone())
-        .find(|key| key.fingerprint().to_hex().eq_ignore_ascii_case(&wanted))
+        .find(|key| {
+            key.fingerprint()
+                .to_hex()
+                .eq_ignore_ascii_case(subkey_fingerprint)
+        })
         .ok_or_else(|| {
             Error::invalid(format!("{subkey_fingerprint} is not a subkey of this key"))
         })?;
@@ -715,7 +683,7 @@ pub fn revoke_subkey(
     let when = if reason.is_hard() {
         SystemTime::now()
     } else {
-        let merged = store.full_cert(fingerprint)?;
+        let merged = store.full_cert_from(&cert)?;
         crate::signature_time(
             merged
                 .keys()
@@ -731,7 +699,7 @@ pub fn revoke_subkey(
         .set_reason_for_revocation(reason.to_openpgp(), message.as_bytes())?
         .build(&mut signer, &cert, &subkey, None)?;
 
-    store_both(store, cert, vec![signature])
+    store_both(store, &cert, vec![signature])
 }
 
 /// The secret key file's certificate, judged by everything the store holds.
@@ -767,39 +735,136 @@ fn standing(cert: &Cert, merged: &Cert) -> Cert {
         })
 }
 
-/// Merge new self-signatures into both halves of the store.
-fn store_both(store: &Store, cert: Cert, signatures: Vec<Signature>) -> Result<Cert> {
+/// Merge new self-signatures into both halves of the store under the store
+/// lock, failing with [`Error::NoSecretKey`] if the secret key was deleted
+/// concurrently rather than resurrecting it.
+fn store_both(store: &Store, cert: &Cert, signatures: Vec<Signature>) -> Result<Cert> {
     let fingerprint = cert.fingerprint().to_hex();
-    let updated = cert.insert_packets(signatures)?.0;
-
-    // The secret certificate is the one that carries key material, so it is
-    // the copy that must not fall behind; cert-d gets the public half — which
-    // insert_secret writes for us, so calling insert as well only serialised
-    // the same certificate into the same place twice.
-    if store.has_secret(&fingerprint) {
-        store.insert_secret(&updated)?;
-    } else {
-        store.insert(&updated)?;
-    }
-    Ok(updated)
+    store.update_secret_if_present(&fingerprint, true, |secret| {
+        Ok(secret.insert_packets(signatures)?.0)
+    })
 }
 
-/// Re-issue a subkey's binding with a new expiry, using the primary key alone.
+/// Re-issue the primary key's direct-key signature and every live user ID's
+/// binding with a new expiry, explicitly dated `when` and with every unhashed
+/// subpacket cleared so third-party packets appended in transit never ride
+/// along into new self-signatures.
+fn rebind_primary_expiry(
+    valid: &sequoia_openpgp::cert::ValidCert<'_>,
+    signer: &mut (dyn sequoia_openpgp::crypto::Signer + Send + Sync),
+    expiration: Option<SystemTime>,
+    when: SystemTime,
+) -> Result<Vec<Signature>> {
+    use sequoia_openpgp::packet::signature::subpacket::SubpacketTag;
+
+    let primary = valid.primary_key().key();
+    let validity = expiration
+        .map(|expires| expires.duration_since(primary.creation_time()))
+        .transpose()
+        .map_err(|_| {
+            Error::invalid(format!(
+                "that expiry is earlier than primary key {} was created",
+                primary.fingerprint().to_hex()
+            ))
+        })?;
+
+    let mut sigs = Vec::new();
+
+    // Direct-key signature, templated from the existing direct-key signature or
+    // from the primary binding signature (stripping non-direct-key subpackets,
+    // matching Sequoia's `set_validity_period_as_of`).
+    let mut direct = match valid.direct_key_signature() {
+        Ok(sig) => SignatureBuilder::from(sig.clone()),
+        Err(_) => {
+            let mut template =
+                SignatureBuilder::from(valid.primary_key().binding_signature().clone())
+                    .set_type(SignatureType::DirectKey);
+            let ha = template.hashed_area_mut();
+            for tag in [
+                SubpacketTag::ExportableCertification,
+                SubpacketTag::Revocable,
+                SubpacketTag::TrustSignature,
+                SubpacketTag::RegularExpression,
+                SubpacketTag::PrimaryUserID,
+                SubpacketTag::SignersUserID,
+                SubpacketTag::ReasonForRevocation,
+                SubpacketTag::SignatureTarget,
+                SubpacketTag::EmbeddedSignature,
+            ] {
+                ha.remove_all(tag);
+            }
+            template
+        }
+    }
+    .set_signature_creation_time(when)?
+    .set_key_validity_period(validity)?;
+    direct
+        .hashed_area_mut()
+        .remove_all(SubpacketTag::PrimaryUserID);
+    direct.unhashed_area_mut().clear();
+    sigs.push(direct.sign_direct_key(signer, None)?);
+
+    // Binding signature for every non-revoked user ID, preserving which one is
+    // primary.
+    let primary_uid = valid.primary_userid().ok().map(|u| u.userid().clone());
+    for ua in valid.userids().revoked(false) {
+        let mut builder = SignatureBuilder::from(ua.binding_signature().clone())
+            .set_signature_creation_time(when)?
+            .set_key_validity_period(validity)?
+            .set_primary_userid(primary_uid.as_ref() == Some(ua.userid()))?;
+        builder.unhashed_area_mut().clear();
+        sigs.push(builder.sign_userid_binding(signer, primary, ua.userid())?);
+    }
+
+    Ok(sigs)
+}
+
+/// Re-issue a subkey's binding with a new expiry dated `when`, clearing its
+/// unhashed area and (when `subkey_signer` is provided) attaching a fresh
+/// primary-key binding back-signature dated `when`.
+fn rebind_subkey_with_expiry(
+    signer: &mut (dyn sequoia_openpgp::crypto::Signer + Send + Sync),
+    subkey_signer: Option<&mut (dyn sequoia_openpgp::crypto::Signer + Send + Sync)>,
+    primary: &Key<PublicParts, PrimaryRole>,
+    subkey: &Key<PublicParts, SubordinateRole>,
+    binding: &Signature,
+    expiration: Option<SystemTime>,
+    when: SystemTime,
+) -> Result<Signature> {
+    let validity = expiration
+        .map(|expires| expires.duration_since(subkey.creation_time()))
+        .transpose()
+        .map_err(|_| {
+            Error::invalid(format!(
+                "that expiry is earlier than subkey {} was created",
+                subkey.fingerprint().to_hex()
+            ))
+        })?;
+
+    let mut builder = SignatureBuilder::from(binding.clone())
+        .set_signature_creation_time(when)?
+        .set_key_validity_period(validity)?;
+    builder.unhashed_area_mut().clear();
+
+    if let Some(subkey_signer) = subkey_signer {
+        let backsig = SignatureBuilder::new(SignatureType::PrimaryKeyBinding)
+            .set_signature_creation_time(when)?
+            .set_hash_algo(binding.hash_algo())
+            .sign_primary_key_binding(subkey_signer, primary, subkey)?;
+        builder = builder.set_embedded_signature(backsig)?;
+    }
+
+    Ok(builder.sign_subkey_binding(signer, primary, subkey)?)
+}
+
+/// Re-issue a subkey's binding with a new expiry, using the primary key alone
+/// (for signing/certifying/auth subkeys whose secret half is absent or a
+/// GnuPG stub).
 ///
-/// What sequoia's own call does, minus the fresh back-signature it would make
-/// with the subkey's secret: the template is the binding the policy currently
-/// accepts, so whatever that carries — including a back-signature, which stays
-/// valid wherever it is moved to — comes across into the replacement.
-///
-/// The unhashed area comes across with it, which [`add_user_id`] deliberately
-/// refuses to do for the binding it copies. It is the opposite question here.
-/// There the template was made over another identity and anything appended to
-/// it in flight is a stranger's; here the template is this subkey's own
-/// binding, and the one packet most likely to be sitting in that area is the
-/// back-signature GnuPG puts there.
-///
-/// Dated `when`, the time [`set_expiry`] waited for, so that it is newer than
-/// the binding it replaces, as sequoia's own re-issues beside it are.
+/// The unhashed area is cleared except for verified embedded back-signature
+/// subpackets (which GnuPG places in the unhashed area), preventing third-party
+/// unhashed subpackets appended in transit from riding along into the new
+/// binding. Dated `when`, the time [`set_expiry`] waited for.
 fn rebind_subkey(
     signer: &mut (dyn sequoia_openpgp::crypto::Signer + Send + Sync),
     primary: &Key<PublicParts, PrimaryRole>,
@@ -3181,5 +3246,71 @@ mod tests {
             0,
             "arbitrary third-party unhashed subpackets must be stripped"
         );
+    }
+
+    #[test]
+    fn set_expiry_strips_injected_unhashed_subpackets_from_all_bindings() {
+        use sequoia_openpgp::packet::signature::subpacket::{
+            NotationData, NotationDataFlags, Subpacket, SubpacketTag, SubpacketValue,
+        };
+
+        let (_dir, store, cert) = scratch();
+        let fp = cert.fingerprint().to_hex();
+
+        // Inject a third-party unhashed NotationData into every self-signature
+        // on the public copy in cert-d (simulating in-transit tampering).
+        let mut tampered_packets = Vec::new();
+        for mut pkt in cert.clone().strip_secret_key_material().into_packets() {
+            if let Packet::Signature(ref mut sig) = pkt {
+                let _ = sig.unhashed_area_mut().add(
+                    Subpacket::new(
+                        SubpacketValue::NotationData(NotationData::new(
+                            "attacker@example.invalid",
+                            b"injected",
+                            NotationDataFlags::empty(),
+                        )),
+                        false,
+                    )
+                    .unwrap(),
+                );
+            }
+            tampered_packets.push(pkt);
+        }
+        let tampered = Cert::from_packets(tampered_packets.into_iter()).unwrap();
+        store.insert(&tampered).unwrap();
+
+        let updated = set_expiry(&store, &fp, Some(Duration::from_secs(86400 * 30)), None).unwrap();
+        let p = policy();
+        let valid = updated.with_policy(&p, None).unwrap();
+        assert_eq!(
+            valid
+                .primary_key()
+                .binding_signature()
+                .unhashed_area()
+                .subpackets(SubpacketTag::NotationData)
+                .count(),
+            0,
+            "primary binding must not inherit injected unhashed subpackets"
+        );
+        for ua in valid.userids() {
+            assert_eq!(
+                ua.binding_signature()
+                    .unhashed_area()
+                    .subpackets(SubpacketTag::NotationData)
+                    .count(),
+                0,
+                "user ID binding must not inherit injected unhashed subpackets"
+            );
+        }
+        for ka in valid.keys().subkeys() {
+            assert_eq!(
+                ka.binding_signature()
+                    .unhashed_area()
+                    .subpackets(SubpacketTag::NotationData)
+                    .count(),
+                0,
+                "subkey binding must not inherit injected unhashed subpackets"
+            );
+        }
     }
 }

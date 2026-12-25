@@ -6,7 +6,7 @@
 //! certificate keeps it forever. Everything in this module is therefore
 //! deliberately explicit about which of the two things is being retracted.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 use std::time::SystemTime;
@@ -207,11 +207,12 @@ pub fn revoke_cert(store: &Store, request: &RevokeRequest) -> Result<Cert> {
     let when = if request.reason.is_hard() {
         SystemTime::now()
     } else {
-        let merged = store.full_cert(&request.fingerprint)?;
+        let merged = store.full_cert_from(&cert)?;
         crate::signature_time(
             merged
                 .primary_key()
                 .self_signatures()
+                .chain(merged.primary_key().self_revocations())
                 .chain(merged.userids().flat_map(|ua| ua.self_signatures())),
         )?
     };
@@ -456,7 +457,9 @@ pub fn read_revocation_file(store: &Store, path: &Path) -> Result<RevocationFile
 
     let mut targets: Vec<(Cert, Vec<Signature>)> = Vec::new();
     let mut refused = Vec::new();
+    let mut refused_sigs: Vec<Signature> = Vec::new();
     let mut designations = None;
+    let mut revoker_cache: HashMap<Fingerprint, Vec<Cert>> = HashMap::new();
     for signature in signatures {
         match target_of(store, &signature) {
             Ok(cert) => match targets
@@ -467,10 +470,16 @@ pub fn read_revocation_file(store: &Store, path: &Path) -> Result<RevocationFile
                 Some((_, theirs)) => theirs.push(signature),
                 None => targets.push((cert, vec![signature])),
             },
-            Err(e) => refused.push(
-                designated_revoker(store, &signature, &mut designations)
-                    .unwrap_or_else(|| e.to_string()),
-            ),
+            Err(e) => {
+                if refused_sigs.iter().any(|s| s.normalized_eq(&signature)) {
+                    continue;
+                }
+                refused.push(
+                    designated_revoker(store, &signature, &mut designations, &mut revoker_cache)
+                        .unwrap_or_else(|| e.to_string()),
+                );
+                refused_sigs.push(signature);
+            }
         }
     }
 
@@ -719,10 +728,14 @@ fn described(cert: &Cert, signatures: &[Signature]) -> Option<(Reason, String)> 
 ///
 /// The store is read for designations once per file, and only once one of its
 /// revocations has been refused.
+/// Maximum distinct issuer handles inspected per signature packet.
+const MAX_ISSUERS: usize = 64;
+
 fn designated_revoker(
     store: &Store,
     signature: &Signature,
     designations: &mut Option<Vec<(Fingerprint, CertRef)>>,
+    revoker_cache: &mut HashMap<Fingerprint, Vec<Cert>>,
 ) -> Option<String> {
     let designations = designations.get_or_insert_with(|| {
         let policy = policy();
@@ -739,7 +752,22 @@ fn designated_revoker(
             .collect()
     });
 
-    let issuers = signature.get_issuers();
+    // Deduplicate and bound issuer handles so a packet padded with thousands
+    // of unhashed issuer subpackets stays bounded.
+    let mut seen_issuers = HashSet::new();
+    let mut issuers = Vec::new();
+    for issuer in signature.get_issuers() {
+        let key = issuer.to_string();
+        if seen_issuers.contains(&key) {
+            continue;
+        }
+        if seen_issuers.len() >= MAX_ISSUERS {
+            break;
+        }
+        seen_issuers.insert(key);
+        issuers.push(issuer);
+    }
+
     let mut targets: Vec<(&Fingerprint, &CertRef)> = Vec::new();
     for (revoker, target) in designations.iter() {
         let named = issuers
@@ -749,26 +777,49 @@ fn designated_revoker(
             && !targets
                 .iter()
                 .any(|(_, seen)| seen.fingerprint() == target.fingerprint())
-            && over(store, signature, revoker, target)
+            && over(store, signature, revoker, target, revoker_cache)
         {
             targets.push((revoker, target));
         }
     }
 
-    let (revoker, _) = targets.first()?;
-    let revoker = store
-        .lookup(&revoker.to_hex())
-        .map_or_else(|_| revoker.to_hex(), |cert| name_of(&cert));
+    if targets.is_empty() {
+        return None;
+    }
+
+    let mut unique_revokers: Vec<&Fingerprint> = Vec::new();
+    for (revoker, _) in &targets {
+        if !unique_revokers.contains(revoker) {
+            unique_revokers.push(*revoker);
+        }
+    }
+    let revoker_names: Vec<String> = unique_revokers
+        .iter()
+        .map(|revoker| {
+            store
+                .lookup_ref(&revoker.to_hex())
+                .map_or_else(|_| revoker.to_hex(), |cert| name_of(&cert))
+        })
+        .collect();
     let names: Vec<String> = targets.iter().map(|(_, target)| name_of(target)).collect();
     let (named, verb, whose) = match names.as_slice() {
         [target] => (target.clone(), "was", target.clone()),
         several => (several.join(" and "), "were", "each of them".to_string()),
     };
-    Some(format!(
-        "{named} {verb} not revoked: the revocation names {revoker} as its maker, a key \
-         {whose} designates to revoke it, and rPGP does not apply revocations by \
-         designated revokers"
-    ))
+    if let [revoker] = revoker_names.as_slice() {
+        Some(format!(
+            "{named} {verb} not revoked: the revocation names {revoker} as its maker, a key \
+             {whose} designates to revoke it, and rPGP does not apply revocations by \
+             designated revokers"
+        ))
+    } else {
+        Some(format!(
+            "{named} {verb} not revoked: the revocation names {} as its maker, keys those \
+             certificates designate to revoke them, and rPGP does not apply revocations by \
+             designated revokers",
+            revoker_names.join(" and ")
+        ))
+    }
 }
 
 /// Whether `signature` is a revocation of `target`'s primary key made by
@@ -779,10 +830,19 @@ fn designated_revoker(
 /// compared with the hash over `target`'s key, which is the test sequoia makes
 /// before it keeps a revocation by another key with a certificate: a
 /// signature over some other key passes it once in 65,536 times.
-fn over(store: &Store, signature: &Signature, revoker: &Fingerprint, target: &Cert) -> bool {
+fn over(
+    store: &Store,
+    signature: &Signature,
+    revoker: &Fingerprint,
+    target: &Cert,
+    revoker_cache: &mut HashMap<Fingerprint, Vec<Cert>>,
+) -> bool {
     let primary = target.primary_key().key();
+    let certs = revoker_cache
+        .entry(revoker.clone())
+        .or_insert_with(|| store.lookup_all(&revoker.to_hex()).unwrap_or_default());
     let mut held = false;
-    for cert in store.lookup_all(&revoker.to_hex()).unwrap_or_default() {
+    for cert in certs.iter() {
         for key in cert.keys().key_handle(revoker.clone()) {
             held = true;
             if signature
@@ -820,9 +880,15 @@ fn over(store: &Store, signature: &Signature, revoker: &Fingerprint, target: &Ce
 pub fn designated_revocations_note(imported: &[Cert]) -> Option<String> {
     let carrying: Vec<String> = imported
         .iter()
-        .filter(|cert| carries_designated_revocation(cert))
-        .map(name_of)
+        .filter_map(designated_revocation_name)
         .collect();
+    format_designated_revocations_note(&carrying)
+}
+
+/// Format the status-line note from pre-collected display names of imported
+/// certificates that carried a designated-revoker revocation (used by streaming
+/// imports such as [`Store::import_file_summary`]).
+pub fn format_designated_revocations_note(carrying: &[String]) -> Option<String> {
     if carrying.is_empty() {
         return None;
     }
@@ -838,6 +904,12 @@ pub fn designated_revocations_note(imported: &[Cert]) -> Option<String> {
     ))
 }
 
+/// Display name of `cert` if it carries a revocation naming a designated
+/// revoker, or `None` otherwise.
+pub(crate) fn designated_revocation_name(cert: &Cert) -> Option<String> {
+    carries_designated_revocation(cert).then(|| name_of(cert))
+}
+
 /// Whether a revocation `cert` carries names as its maker a key `cert`
 /// designates to revoke it.
 fn carries_designated_revocation(cert: &Cert) -> bool {
@@ -845,11 +917,29 @@ fn carries_designated_revocation(cert: &Cert) -> bool {
         .revocation_keys(&policy())
         .map(|key| KeyHandle::from(key.revoker().1))
         .collect();
+    if revokers.is_empty() {
+        return false;
+    }
     cert.primary_key()
         .other_revocations()
         .filter(|signature| signature.typ() == SignatureType::KeyRevocation)
-        .flat_map(|signature| signature.get_issuers())
-        .any(|issuer| revokers.iter().any(|revoker| revoker.aliases(&issuer)))
+        .any(|signature| {
+            let mut seen = HashSet::new();
+            for issuer in signature.get_issuers() {
+                let key = issuer.to_string();
+                if seen.contains(&key) {
+                    continue;
+                }
+                if seen.len() >= MAX_ISSUERS {
+                    break;
+                }
+                seen.insert(key);
+                if revokers.iter().any(|revoker| revoker.aliases(&issuer)) {
+                    return true;
+                }
+            }
+            false
+        })
 }
 
 /// Merge into `cert` those of `signatures` that really do revoke it, and
@@ -880,6 +970,7 @@ fn apply(store: &Store, cert: Cert, signatures: Vec<Signature>) -> Result<Cert> 
     // the hard revocation beside it too, which is the one that matters and
     // which nothing overrides. What is left out goes unreported, since
     // storing it would have changed nothing.
+    let total = signatures.len();
     let merged = cert.clone().insert_packets(signatures.clone())?.0;
     let signatures: Vec<Signature> = signatures
         .into_iter()
@@ -890,41 +981,29 @@ fn apply(store: &Store, cert: Cert, signatures: Vec<Signature>) -> Result<Cert> 
             "that signature does not revoke {fingerprint}"
         )));
     }
-    let revoked = cert.insert_packets(signatures.clone())?.0;
+    let revoked = if signatures.len() == total {
+        merged
+    } else {
+        cert.insert_packets(signatures.clone())?.0
+    };
 
     store.insert(&revoked)?;
 
-    // Keep the secret copy in step, since it is the key's whole copy: what the
-    // lifecycle operations start from, and what a backup of the key holds. The
-    // signatures have to be merged into the *secret* certificate: `revoked`
-    // may have come from cert-d, which only ever holds the public half.
+    // Keep the secret copy in step under the store lock so a concurrent delete
+    // cannot be resurrected, without re-writing cert-d (which already holds
+    // `revoked` from the insert above).
     //
     // The revocation is stored by now, so nothing past this point can make it
     // a revocation that was not made. A secret key file that will not read
-    // used to fail the whole call here, after the write above, and it is the
-    // very case the emergency path serves: every attempt was reported as
-    // failed, with a reason about something else, while cert-d showed the key
-    // revoked. The file is left as it is for the damaged-file survey to go on
-    // reporting, since nothing can be merged into it.
-    if store.has_secret(&fingerprint) {
-        let updated = store
-            .secret_cert(&fingerprint)
-            .map_err(|e| match e {
-                Error::NoSecretKey(_) => e,
-                e => Error::invalid(format!("the secret key file will not read ({e})")),
-            })
-            .and_then(|secret| store.insert_secret(&secret.insert_packets(signatures)?.0));
-        match updated {
-            Ok(()) => {}
-            // Deleted since `has_secret` looked, so there is no copy left to
-            // keep in step.
-            Err(Error::NoSecretKey(_)) => {}
-            // The secret key file took the revocation, and cert-d then
-            // refused the public half insert_secret merges into it, which
-            // already carries the revocation from the write above.
-            Err(Error::PublicCertNotUpdated(_)) => {}
-            Err(e) => return Err(Error::SecretKeyNotUpdated(Box::new(e))),
-        }
+    // reports `Error::SecretKeyNotUpdated`, leaving the damaged file untouched
+    // for the damaged-file survey while cert-d already shows the key revoked.
+    match store.update_secret_if_present(&fingerprint, false, |secret| {
+        Ok(secret.insert_packets(signatures)?.0)
+    }) {
+        Ok(_) => {}
+        // No secret key, or deleted concurrently — nothing to keep in step.
+        Err(Error::NoSecretKey(_)) => {}
+        Err(e) => return Err(Error::SecretKeyNotUpdated(Box::new(e))),
     }
     Ok(revoked)
 }
@@ -993,7 +1072,7 @@ pub(crate) fn name_of(cert: &Cert) -> String {
 /// Sequoia's key iterators cannot answer it. `revoked(false)` reports each
 /// key's own revocation, and for a subkey that says nothing about the
 /// certificate's: `ValidKeyAmalgamation::revocation_status` (sequoia-openpgp
-/// 2.4.1) consults the certificate only for the primary key. A certificate
+/// 2.5) consults the certificate only for the primary key. A certificate
 /// revoked as a whole therefore keeps offering healthy-looking signing and
 /// encryption subkeys. `alive()` *does* consult the certificate, which is why
 /// expiry was caught all along and revocation was not.
@@ -1013,14 +1092,19 @@ pub(crate) fn name_of(cert: &Cert) -> String {
 ///
 /// `RevocationStatus::CouldBe` is not treated as a revocation. Sequoia puts
 /// every signature in `other_revocations` there without verifying any of them
-/// — `revocation_status_intern` (cert/bundle.rs, sequoia-openpgp 2.4.1) never
+/// — `revocation_status_intern` (cert/bundle.rs, sequoia-openpgp 2.5) never
 /// promotes one to `Revoked` — so it collects third-party packets in general
 /// and not only the designated-revoker case. Anyone can write such a packet, so
 /// acting on one would let a stranger take a key out of service. It also means
 /// this agrees exactly with the Revoked pill [`crate::CertSummary`] already
 /// draws, and no one meets a refusal for a certificate the app shows as valid.
 pub(crate) fn refuse_if_revoked(cert: &Cert) -> Result<()> {
-    refuse_if_revoked_as(cert, None)
+    refuse_if_revoked_as_at(cert, None, None)
+}
+
+/// [`refuse_if_revoked`] evaluated at an explicit reference time `at`.
+pub(crate) fn refuse_if_revoked_at(cert: &Cert, at: Option<SystemTime>) -> Result<()> {
+    refuse_if_revoked_as_at(cert, None, at)
 }
 
 /// [`refuse_if_revoked`] where the operation has two certificates in play and
@@ -1031,19 +1115,18 @@ pub(crate) fn refuse_if_revoked(cert: &Cert) -> Result<()> {
 /// has been revoked" leaves the reader to guess whether Carol was the one being
 /// vouched for or the one vouching.
 pub(crate) fn refuse_if_revoked_as(cert: &Cert, role: Option<&str>) -> Result<()> {
-    let policy = policy();
-    if !matches!(
-        cert.revocation_status(&policy, None),
-        RevocationStatus::Revoked(_)
-    ) {
-        return Ok(());
-    }
+    refuse_if_revoked_as_at(cert, role, None)
+}
 
-    // `revocation_reason` reads the same status, so the only way it says
-    // nothing here is a Revoked set with no signatures in it, which sequoia
-    // does not build. Naming the harshest reading of a missing reason keeps the
-    // message honest if that ever changes.
-    let reason = revocation_reason(cert).map_or(Reason::Unspecified, |(reason, _)| reason);
+fn refuse_if_revoked_as_at(cert: &Cert, role: Option<&str>, at: Option<SystemTime>) -> Result<()> {
+    let policy = policy();
+    let RevocationStatus::Revoked(signatures) = cert.revocation_status(&policy, at) else {
+        return Ok(());
+    };
+
+    // Naming the harshest reading of a missing reason keeps the message honest
+    // if Sequoia ever returns a Revoked set without a reason subpacket.
+    let reason = reported(signatures).map_or(Reason::Unspecified, |(reason, _)| reason);
     let name = name_of(cert);
     Err(Error::Revoked {
         name: match role {
@@ -2388,12 +2471,11 @@ mod tests {
         store.insert_secret(&mine).unwrap();
         store.insert(&other).unwrap();
 
-        // Write Other's revocation certificate, but hand it to the store while
-        // only Mine is a plausible target.
+        // (1) A revocation for Stranger (absent from this store) is refused as
+        // unknown and leaves both Mine and Other untouched.
         let generated = generate(&KeyGenRequest::new("Stranger <s@example.org>")).unwrap();
         let path = dir.path().join("stranger.rev");
         std::fs::write(&path, armor(&generated.revocation).unwrap()).unwrap();
-        let _ = other;
 
         let file = read_revocation_file(&store, &path).unwrap();
         assert!(file.revocations.is_empty(), "{:?}", file.revocations);
@@ -2401,8 +2483,40 @@ mod tests {
             file.refused,
             ["the revocation is for a certificate that is not in this store"]
         );
+
+        // (2) A revocation signed by Stranger but carrying Other's issuer
+        // fingerprint in its unhashed area resolves to Other in the store and
+        // is refused as not revoking Other.
+        let mut forged = generated.revocation.clone();
+        forged
+            .unhashed_area_mut()
+            .add(
+                sequoia_openpgp::packet::signature::subpacket::Subpacket::new(
+                    sequoia_openpgp::packet::signature::subpacket::SubpacketValue::IssuerFingerprint(
+                        other.fingerprint(),
+                    ),
+                    false,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let forged_path = dir.path().join("forged-other.rev");
+        std::fs::write(&forged_path, armor(&forged).unwrap()).unwrap();
+        let forged_file = read_revocation_file(&store, &forged_path).unwrap();
+        assert!(forged_file.revocations.is_empty());
+        assert_eq!(
+            forged_file.refused,
+            [format!(
+                "that signature does not revoke {}",
+                other.fingerprint().to_hex()
+            )]
+        );
         assert_eq!(
             CertSummary::from_cert(&store.lookup(&mine.fingerprint().to_hex()).unwrap()).validity,
+            Validity::Valid
+        );
+        assert_eq!(
+            CertSummary::from_cert(&store.lookup(&other.fingerprint().to_hex()).unwrap()).validity,
             Validity::Valid
         );
     }

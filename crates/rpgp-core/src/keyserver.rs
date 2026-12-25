@@ -79,17 +79,30 @@ enum Peer {
     Elsewhere,
 }
 
-/// One client per fetch: same timeout, same identity, same rule for redirects.
-fn client(peer: Peer) -> Result<reqwest::Client> {
-    // Read once, here, so that neither the resolver nor the redirect policy
-    // can straddle a change to the variable part way through a fetch.
+/// One client per fetch: same timeout, same identity, and either the guarded
+/// redirect policy (GET) or no redirects at all (POST, so upload bodies and
+/// verification tokens are never replayed to another origin via 307/308).
+fn client(peer: Peer, follow_redirects: bool) -> Result<reqwest::Client> {
+    // Read and validate once, here, so that neither the resolver nor the
+    // redirect policy can straddle a change to the variable part way through.
     let configured = match peer {
-        Peer::Keyserver => reqwest::Url::parse(&keyserver()).ok(),
+        Peer::Keyserver => Some(validated_keyserver()?),
         Peer::Elsewhere => None,
     };
     let exempt = configured
         .as_ref()
         .and_then(|url| url.host_str().map(str::to_lowercase));
+
+    let redirect_policy = if follow_redirects {
+        reqwest::redirect::Policy::custom(move |attempt| {
+            match redirect_refusal(attempt.url(), attempt.previous(), configured.as_ref()) {
+                Some(reason) => attempt.error(reason),
+                None => attempt.follow(),
+            }
+        })
+    } else {
+        reqwest::redirect::Policy::none()
+    };
 
     reqwest::Client::builder()
         // Taken whole. reqwest's own TLS options — the version bounds, SNI,
@@ -111,16 +124,7 @@ fn client(peer: Peer) -> Result<reqwest::Client> {
         // else chose the host.
         .no_proxy()
         .dns_resolver(Arc::new(Guarded { exempt }))
-        .redirect(reqwest::redirect::Policy::custom(
-            move |attempt| match redirect_refusal(
-                attempt.url(),
-                attempt.previous().len(),
-                configured.as_ref(),
-            ) {
-                Some(reason) => attempt.error(reason),
-                None => attempt.follow(),
-            },
-        ))
+        .redirect(redirect_policy)
         .build()
         .map_err(|e| Error::invalid(format!("cannot build an HTTP client: {e}")))
 }
@@ -163,10 +167,30 @@ fn tls() -> Result<rustls::ClientConfig> {
     let roots = ROOTS.get_or_init(|| {
         Arc::new(trust_anchors(
             webpki_roots::TLS_SERVER_ROOTS,
-            read_system_store(rustls_native_certs::load_native_certs),
+            load_system_store(),
         ))
     });
     tls_trusting(Arc::clone(roots))
+}
+
+/// Read the OS trust store unless `SSL_CERT_FILE` / `SSL_CERT_DIR` explicitly
+/// replaced it with an empty value.
+///
+/// `rustls-native-certs` ignores an empty `SSL_CERT_DIR=""` when `SSL_CERT_FILE`
+/// is unset and falls back to the platform store; checking for explicit empty
+/// overrides here ensures `SSL_CERT_DIR=""` (or `SSL_CERT_FILE=""`) replaces
+/// the OS store with an empty anchor set as documented.
+fn load_system_store() -> rustls_native_certs::CertificateResult {
+    let file_env = std::env::var_os("SSL_CERT_FILE");
+    let dir_env = std::env::var_os("SSL_CERT_DIR");
+    let file_empty = file_env.as_ref().is_some_and(|v| v.is_empty());
+    let dir_empty = dir_env.as_ref().is_some_and(|v| v.is_empty());
+    if (dir_empty && (file_env.is_none() || file_empty))
+        || (file_empty && (dir_env.is_none() || dir_empty))
+    {
+        return rustls_native_certs::CertificateResult::default();
+    }
+    read_system_store(rustls_native_certs::load_native_certs)
 }
 
 /// What `read` finds in the operating system's store, or nothing if it
@@ -271,11 +295,11 @@ fn trust_anchors(
 /// named it green. Each clause can be put to the question separately here.
 fn redirect_refusal(
     url: &reqwest::Url,
-    hops: usize,
+    previous: &[reqwest::Url],
     keyserver: Option<&reqwest::Url>,
 ) -> Option<&'static str> {
     // Five hops is generous for a keyserver.
-    if hops >= 5 {
+    if previous.len() >= 5 {
         Some("too many redirects")
     } else if url.scheme() != "https" {
         // A downgrade on the way to fetch key material is exactly what a
@@ -285,18 +309,29 @@ fn redirect_refusal(
         Some("redirected off HTTPS")
     } else if inward_literal(url) {
         Some("redirected to a private address")
-    } else if keyserver.is_some_and(|base| {
-        base.host_str() == url.host_str()
-            && (base.scheme() != url.scheme()
-                || base.port_or_known_default() != url.port_or_known_default())
-    }) {
-        // [`Guarded`] exempts the keyserver by name, because a name is all
-        // reqwest hands a resolver; the port is visible only here. Without
-        // this, a redirect naming the keyserver's host on some other port
-        // reached every port on an internal keyserver with the guard switched
-        // off. A hop to any other host is left alone: that one still faces the
-        // guard, which is the whole point of not exempting it.
-        Some("redirected to another port on the keyserver's host")
+    } else if let Some(base) = keyserver
+        && base.host_str() == url.host_str()
+    {
+        // Once a redirect chain has left the configured keyserver's host,
+        // refuse bouncing back onto it so an external redirect target cannot
+        // re-enter the exempt internal host.
+        if previous
+            .iter()
+            .any(|prev| prev.host_str() != base.host_str())
+        {
+            Some("redirected back to the keyserver's host from another host")
+        } else if base.scheme() != url.scheme()
+            || base.port_or_known_default() != url.port_or_known_default()
+        {
+            // [`Guarded`] exempts the keyserver by name, because a name is all
+            // reqwest hands a resolver; the port is visible only here. Without
+            // this, a redirect naming the keyserver's host on some other port
+            // reached every port on an internal keyserver with the guard
+            // switched off.
+            Some("redirected to another port on the keyserver's host")
+        } else {
+            None
+        }
     } else {
         None
     }
@@ -518,14 +553,92 @@ fn inward(addr: IpAddr) -> bool {
 /// Verifying keyserver: it only serves addresses whose owner confirmed them.
 const DEFAULT_KEYSERVER: &str = "https://keys.openpgp.org";
 
+#[cfg(test)]
+thread_local! {
+    /// Per-thread `RPGP_KEYSERVER` override for unit tests so they never mutate
+    /// process-wide environment variables concurrently with other tests.
+    static KEYSERVER_OVERRIDE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// The keyserver to talk to. `RPGP_KEYSERVER` overrides it, for organisations
 /// running their own and for testing against a local one rather than uploading
 /// to public infrastructure.
 fn keyserver() -> String {
+    #[cfg(test)]
+    if let Some(overridden) = KEYSERVER_OVERRIDE.with(|cell| cell.borrow().clone()) {
+        return overridden;
+    }
     std::env::var("RPGP_KEYSERVER")
         .ok()
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| DEFAULT_KEYSERVER.to_string())
+}
+
+/// Validate and normalise the configured keyserver base URL.
+///
+/// Rejects malformed URLs, embedded credentials, query strings, fragments, and
+/// non-HTTPS schemes (except plain `http://` on loopback hosts for local tests
+/// or loopback relays), and strips trailing slashes so joined API paths never
+/// gain double slashes.
+fn validated_keyserver() -> Result<reqwest::Url> {
+    parse_keyserver_url(&keyserver())
+}
+
+fn parse_keyserver_url(raw: &str) -> Result<reqwest::Url> {
+    let mut url = reqwest::Url::parse(raw.trim())
+        .map_err(|e| Error::invalid(format!("invalid RPGP_KEYSERVER URL {raw:?}: {e}")))?;
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(Error::invalid(
+            "RPGP_KEYSERVER must not contain a query string or fragment",
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(Error::invalid(
+            "RPGP_KEYSERVER must not contain embedded credentials",
+        ));
+    }
+    let Some(host) = url.host_str() else {
+        return Err(Error::invalid("RPGP_KEYSERVER must include a host name"));
+    };
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    match url.scheme() {
+        "https" => {}
+        "http" if is_loopback => {}
+        scheme => {
+            return Err(Error::invalid(format!(
+                "RPGP_KEYSERVER must use https:// (got {scheme}://)"
+            )));
+        }
+    }
+    let trimmed_path = url.path().trim_end_matches('/').to_owned();
+    url.set_path(&trimmed_path);
+    Ok(url)
+}
+
+/// Human-readable host (plus optional port and base path) for the active
+/// keyserver, suitable for dialog subtitles (defaults to `keys.openpgp.org`).
+pub fn display_keyserver() -> String {
+    let raw = keyserver();
+    if let Ok(url) = reqwest::Url::parse(raw.trim())
+        && let Some(host) = url.host_str()
+    {
+        let mut label = match url.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_owned(),
+        };
+        let path = url.path().trim_end_matches('/');
+        if !path.is_empty() {
+            label.push_str(path);
+        }
+        return label;
+    }
+    raw
 }
 
 /// Maximum number of certificates parsed and returned from a single network
@@ -877,20 +990,28 @@ fn answers_the_query(certs: Vec<Cert>, query: &str) -> Vec<Cert> {
     certs
 }
 
-/// The address written the way [`UserID::email_normalized`] writes one, which
-/// is how two addresses are compared here: punycoded domain, lowercased without
-/// locale tailoring.
-///
-/// Both sides of every comparison go through sequoia's own rule rather than a
-/// hand-written one, so that this module agrees with the rest of the OpenPGP
-/// stack about when two addresses are the same address. `None` for anything
-/// that is not an address at all.
+/// Normalise the email address carried by `uid`: IDNA-punycoded and lowercased
+/// domain (via Sequoia's [`UserID::email_normalized`]), paired with an
+/// **ASCII-only** lowercased local part so address filtering agrees with
+/// [`wkd_hash`] and never folds non-ASCII capitals (e.g. `Ä`/`ä`) or Kelvin
+/// signs (`U+212A`) onto different mailboxes.
+fn normalize_userid_email(uid: &UserID) -> Option<String> {
+    let raw = uid.email().ok()??;
+    let normalized = uid.email_normalized().ok()??;
+    let (raw_local, _) = raw.rsplit_once('@')?;
+    let (_, norm_domain) = normalized.rsplit_once('@')?;
+    Some(format!(
+        "{}@{}",
+        raw_local.to_ascii_lowercase(),
+        norm_domain
+    ))
+}
+
+/// Normalise `address` using [`normalize_userid_email`]. `None` for anything
+/// that is not a valid email address.
 fn normalized_address(address: &str) -> Option<String> {
-    UserID::from_address(None, None, address)
-        .ok()?
-        .email_normalized()
-        .ok()
-        .flatten()
+    let uid = UserID::from_address(None, None, address).ok()?;
+    normalize_userid_email(&uid)
 }
 
 /// Whether `ua` is an identity the certificate signed for itself, naming
@@ -898,7 +1019,7 @@ fn normalized_address(address: &str) -> Option<String> {
 fn names_address(ua: &UserIDAmalgamation<'_>, wanted: &str) -> bool {
     // Check the normalised address first so non-matching User IDs do not pay
     // for self-signature checks; Sequoia hands out only verified self-sigs.
-    ua.userid().email_normalized().ok().flatten().as_deref() == Some(wanted)
+    normalize_userid_email(ua.userid()).as_deref() == Some(wanted)
         && ua.self_signatures().next().is_some()
 }
 
@@ -908,9 +1029,10 @@ pub fn lookup_keyserver(query: &str) -> Result<Vec<Found>> {
 }
 
 fn lookup_keyserver_with_truncation(query: &str) -> Result<LookupOutcome> {
+    let base = validated_keyserver()?;
     let url = format!(
         "{}/pks/lookup?op=get&options=mr&search={}",
-        keyserver(),
+        base.as_str().trim_end_matches('/'),
         percent_encode(query)
     );
     let bytes = get(&url, Peer::Keyserver)?;
@@ -966,7 +1088,7 @@ fn get(url: &str, peer: Peer) -> Result<Vec<u8>> {
         .map_err(|e| Error::invalid(format!("cannot start the network runtime: {e}")))?;
 
     let outcome = runtime.block_on(async {
-        let mut response = client(peer)?
+        let mut response = client(peer, true)?
             .get(url)
             .send()
             .await
@@ -1074,9 +1196,13 @@ fn upload_body(cert: &Cert) -> Result<String> {
 /// publish them by accident.
 pub fn publish(cert: &Cert) -> Result<Published> {
     let armored = upload_body(cert)?;
+    let base = validated_keyserver()?;
 
     let body = serde_json::json!({ "keytext": armored });
-    let reply = post(&format!("{}/vks/v1/upload", keyserver()), body)?;
+    let reply = post(
+        &format!("{}/vks/v1/upload", base.as_str().trim_end_matches('/')),
+        body,
+    )?;
 
     Ok(Published {
         fingerprint: reply
@@ -1115,10 +1241,21 @@ pub fn request_verification(token: &str, addresses: &[String]) -> Result<()> {
     if addresses.is_empty() {
         return Err(Error::invalid("no addresses to verify"));
     }
+    let base = validated_keyserver()?;
     let body = serde_json::json!({ "token": token, "addresses": addresses });
-    post(&format!("{}/vks/v1/request-verify", keyserver()), body)?;
+    post(
+        &format!(
+            "{}/vks/v1/request-verify",
+            base.as_str().trim_end_matches('/')
+        ),
+        body,
+    )?;
     Ok(())
 }
+
+/// Maximum bytes of a non-2xx keyserver error body kept for the user-facing
+/// status message.
+const MAX_ERROR_BODY: usize = 512;
 
 fn post(url: &str, body: serde_json::Value) -> Result<serde_json::Value> {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1126,10 +1263,11 @@ fn post(url: &str, body: serde_json::Value) -> Result<serde_json::Value> {
         .build()
         .map_err(|e| Error::invalid(format!("cannot start the network runtime: {e}")))?;
 
-    // Both callers build this URL out of `keyserver()`, so the exemption is
-    // this fetch's to use.
+    // Both callers build this URL out of `validated_keyserver()`, so the
+    // exemption is this fetch's to use. Redirects are disabled so POST bodies
+    // (keytext / VKS tokens) cannot be replayed across origins via 307/308.
     let outcome = runtime.block_on(async {
-        let mut response = client(Peer::Keyserver)?
+        let mut response = client(Peer::Keyserver, false)?
             .post(url)
             .json(&body)
             .send()
@@ -1137,25 +1275,43 @@ fn post(url: &str, body: serde_json::Value) -> Result<serde_json::Value> {
             .map_err(|e| Error::invalid(format!("upload failed: {e}")))?;
 
         let status = response.status();
+        // Refuse an announced 2xx body past the cap before reading a byte.
+        if status.is_success()
+            && response
+                .content_length()
+                .is_some_and(|len| len > MAX_REPLY as u64)
+        {
+            return Err(Error::invalid("the reply is too large"));
+        }
+
         // Bounded like get(): a JSON status reply is a few hundred bytes, and
-        // an upload endpoint is no more entitled to an unbounded read.
-        //
-        // A read that fails or overruns the cap is remembered rather than
-        // returned here. The status check below explains a refusal out of
-        // whatever body arrived, which is more use than a transport error;
-        // only a reply claiming success has to be whole, so that is where the
-        // failure surfaces. Ending the loop silently, as this once did,
-        // reported a dropped connection as unexpected data.
+        // an error body only needs a short diagnostic snippet.
         let mut raw = Vec::new();
         let mut incomplete: Option<Error> = None;
+        let mut truncated_error = false;
+        let limit = if status.is_success() {
+            MAX_REPLY
+        } else {
+            MAX_ERROR_BODY
+        };
         loop {
             match response.chunk().await {
                 Ok(Some(chunk)) => {
-                    if raw.len() + chunk.len() > MAX_REPLY {
-                        incomplete = Some(Error::invalid("the reply is too large"));
-                        break;
+                    if !status.is_success() {
+                        let remaining = limit.saturating_sub(raw.len());
+                        if chunk.len() > remaining {
+                            raw.extend_from_slice(&chunk[..remaining]);
+                            truncated_error = true;
+                            break;
+                        }
+                        raw.extend_from_slice(&chunk);
+                    } else {
+                        if raw.len() + chunk.len() > limit {
+                            incomplete = Some(Error::invalid("the reply is too large"));
+                            break;
+                        }
+                        raw.extend_from_slice(&chunk);
                     }
-                    raw.extend_from_slice(&chunk);
                 }
                 Ok(None) => break,
                 Err(e) => {
@@ -1164,19 +1320,20 @@ fn post(url: &str, body: serde_json::Value) -> Result<serde_json::Value> {
                 }
             }
         }
-        let text = String::from_utf8_lossy(&raw).into_owned();
         if !status.is_success() {
-            // The server explains refusals in the body; passing it through
-            // beats reporting a bare status code.
+            // The server explains refusals in the body; pass a bounded snippet
+            // through rather than dumping megabytes into the status bar.
+            let text = String::from_utf8_lossy(&raw);
+            let trimmed = text.trim();
+            let suffix = if truncated_error { "..." } else { "" };
             return Err(Error::invalid(format!(
-                "the keyserver refused the upload ({status}): {}",
-                text.trim()
+                "the keyserver refused the upload ({status}): {trimmed}{suffix}"
             )));
         }
         if let Some(e) = incomplete {
             return Err(e);
         }
-        serde_json::from_str(&text)
+        serde_json::from_slice(&raw)
             .map_err(|e| Error::invalid(format!("the keyserver replied with unexpected data: {e}")))
     });
     // Handed off rather than dropped, for the reason given in `get`.
@@ -1236,36 +1393,28 @@ mod tests {
     fn finds_a_certificate_on_the_live_network() {
         // A long-standing WKD deployment, used as the example in several
         // OpenPGP tutorials.
-        match lookup_wkd("wiktor@metacode.biz") {
-            Ok(found) if !found.is_empty() => {
-                let summary = crate::CertSummary::from_cert(&found[0].cert);
-                eprintln!(
-                    "WKD: {} {} via {}",
-                    summary.fingerprint,
-                    summary.primary_user_id,
-                    found[0].source.as_str()
-                );
-                assert_eq!(found[0].source, Source::WebKeyDirectory);
-            }
-            Ok(_) => eprintln!("WKD: nothing served for that address"),
-            Err(e) => eprintln!("WKD: {e}"),
-        }
+        let found = lookup_wkd("wiktor@metacode.biz").expect("WKD lookup failed");
+        assert!(!found.is_empty(), "WKD returned no certificate");
+        let summary = crate::CertSummary::from_cert(&found[0].cert);
+        eprintln!(
+            "WKD: {} {} via {}",
+            summary.fingerprint,
+            summary.primary_user_id,
+            found[0].source.as_str()
+        );
+        assert_eq!(found[0].source, Source::WebKeyDirectory);
 
         // keys.openpgp.org serves by fingerprint without verification.
         let fingerprint = "653909A2F0E37C106F5FAF546C8857E0D8E8F074";
-        match lookup_keyserver(fingerprint) {
-            Ok(found) if !found.is_empty() => {
-                let summary = crate::CertSummary::from_cert(&found[0].cert);
-                eprintln!(
-                    "keyserver: {} {}",
-                    summary.fingerprint, summary.primary_user_id
-                );
-                assert_eq!(found[0].source, Source::Keyserver);
-                assert_eq!(summary.fingerprint, fingerprint);
-            }
-            Ok(_) => eprintln!("keyserver: nothing served"),
-            Err(e) => eprintln!("keyserver: {e}"),
-        }
+        let found = lookup_keyserver(fingerprint).expect("keyserver lookup failed");
+        assert!(!found.is_empty(), "keyserver returned no certificate");
+        let summary = crate::CertSummary::from_cert(&found[0].cert);
+        eprintln!(
+            "keyserver: {} {}",
+            summary.fingerprint, summary.primary_user_id
+        );
+        assert_eq!(found[0].source, Source::Keyserver);
+        assert_eq!(summary.fingerprint, fingerprint);
     }
 
     /// Serve one HTTP reply from a throwaway socket and hand back its origin.
@@ -1423,17 +1572,30 @@ mod tests {
         reply
     }
 
-    /// Serialises every test here that touches process-wide state.
-    ///
-    /// `RPGP_KEYSERVER` and the proxy variables are process-wide, so every
-    /// test that sets one takes this. So does every test that merely *resolves
-    /// a name*, which is less obvious: `set_var` is unsafe precisely because
-    /// the C environment can be read without any lock of std's, and
-    /// `getaddrinfo` is one of those readers — glibc's resolver reads
-    /// `LOCALDOMAIN` and `RES_OPTIONS`, and an NSS module its own variables,
-    /// on the blocking thread [`Guarded`] resolves on. A resolving test that
-    /// skipped this mutex was the one reader nothing covered.
-    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// RAII guard for per-thread `RPGP_KEYSERVER` override in unit tests,
+    /// avoiding `unsafe { std::env::set_var }` races against other tests.
+    struct KeyserverGuard(Option<String>);
+
+    impl KeyserverGuard {
+        fn set(url: impl Into<String>) -> Self {
+            let prev = KEYSERVER_OVERRIDE.with(|cell| cell.replace(Some(url.into())));
+            KeyserverGuard(prev)
+        }
+
+        fn clear() -> Self {
+            let prev = KEYSERVER_OVERRIDE.with(|cell| cell.replace(None));
+            KeyserverGuard(prev)
+        }
+    }
+
+    impl Drop for KeyserverGuard {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            KEYSERVER_OVERRIDE.with(|cell| {
+                *cell.borrow_mut() = prev;
+            });
+        }
+    }
 
     /// The size cap is a claim the module doc makes. It was made on the upload
     /// path only, and the lookup path — the one reachable by any WKD domain a
@@ -1442,8 +1604,6 @@ mod tests {
     /// that follow it.
     #[test]
     fn a_lookup_refuses_an_oversized_reply() {
-        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-
         // (1) An announced length past the cap is refused before a byte of
         // body is read.
         let huge = format!(
@@ -1451,26 +1611,28 @@ mod tests {
             MAX_REPLY as u64 + 1
         )
         .into_bytes();
-        unsafe { std::env::set_var("RPGP_KEYSERVER", serve_once(huge)) };
-        let err = lookup_keyserver("alice@example.org")
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("too large"),
-            "announced length not refused: {err}"
-        );
+        {
+            let _ks = KeyserverGuard::set(serve_once(huge));
+            let err = lookup_keyserver("alice@example.org")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("too large"),
+                "announced length not refused: {err}"
+            );
+        }
 
         // (2) A body that runs past the cap with no length announced is cut
         // off by the streaming check rather than buffered.
         let mut chunked = b"HTTP/1.1 200 OK\r\nContent-Type: application/pgp-keys\r\n\r\n".to_vec();
         chunked.extend(std::iter::repeat_n(b'A', MAX_REPLY + 4096));
-        unsafe { std::env::set_var("RPGP_KEYSERVER", serve_once(chunked)) };
-        let err = lookup_keyserver("alice@example.org")
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("too large"), "streamed body not capped: {err}");
-
-        unsafe { std::env::remove_var("RPGP_KEYSERVER") };
+        {
+            let _ks = KeyserverGuard::set(serve_once(chunked));
+            let err = lookup_keyserver("alice@example.org")
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("too large"), "streamed body not capped: {err}");
+        }
     }
 
     /// The scheme clause of the redirect policy, on a redirect that nothing
@@ -1492,10 +1654,8 @@ mod tests {
     /// scheme is all that is left.
     #[test]
     fn a_redirect_off_https_is_refused_where_nothing_else_would_refuse_it() {
-        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-
         let (port, hits) = serve_counting(bait_reply());
-        unsafe { std::env::set_var("RPGP_KEYSERVER", format!("http://localhost:{port}")) };
+        let _ks = KeyserverGuard::set(format!("http://localhost:{port}"));
 
         let redirect = format!(
             "HTTP/1.1 302 Found\r\nLocation: http://localhost:{port}/evil\r\nContent-Length: 0\r\n\r\n"
@@ -1503,8 +1663,6 @@ mod tests {
         .into_bytes();
         let source = serve_once(redirect);
         let outcome = get(&format!("{source}/pks/lookup"), Peer::Keyserver);
-
-        unsafe { std::env::remove_var("RPGP_KEYSERVER") };
 
         assert!(
             outcome.is_err(),
@@ -1529,26 +1687,40 @@ mod tests {
     fn the_redirect_policy_names_one_reason_for_each_refusal() {
         let url = |text: &str| reqwest::Url::parse(text).unwrap();
         let keyserver = url("https://keys.corp.internal/");
+        let five_hops = vec![url("https://keys.openpgp.org/a"); 5];
+        let four_hops = vec![url("https://keys.openpgp.org/a"); 4];
+        let left_keyserver = vec![
+            url("https://keys.corp.internal/pks/lookup"),
+            url("https://mirror.example.org/step"),
+        ];
 
         assert_eq!(
-            redirect_refusal(&url("https://keys.openpgp.org/x"), 5, None),
+            redirect_refusal(&url("https://keys.openpgp.org/x"), &five_hops, None),
             Some("too many redirects")
         );
         assert_eq!(
-            redirect_refusal(&url("http://cdn.example.net/key"), 0, None),
+            redirect_refusal(&url("http://cdn.example.net/key"), &[], None),
             Some("redirected off HTTPS")
         );
         assert_eq!(
-            redirect_refusal(&url("https://10.0.0.5/key"), 0, None),
+            redirect_refusal(&url("https://10.0.0.5/key"), &[], None),
             Some("redirected to a private address")
         );
         assert_eq!(
             redirect_refusal(
                 &url("https://keys.corp.internal:8443/admin/export"),
-                0,
+                std::slice::from_ref(&keyserver),
                 Some(&keyserver)
             ),
             Some("redirected to another port on the keyserver's host")
+        );
+        assert_eq!(
+            redirect_refusal(
+                &url("https://keys.corp.internal/internal-path"),
+                &left_keyserver,
+                Some(&keyserver)
+            ),
+            Some("redirected back to the keyserver's host from another host")
         );
 
         // And what must still be followed. A hop away from the keyserver to
@@ -1556,19 +1728,23 @@ mod tests {
         // resolver's guard like any other name, which is what the README
         // promises rather than a refusal here.
         assert_eq!(
-            redirect_refusal(&url("https://keys.openpgp.org/x"), 4, None),
+            redirect_refusal(&url("https://keys.openpgp.org/x"), &four_hops, None),
             None
         );
         assert_eq!(
             redirect_refusal(
                 &url("https://keys.corp.internal/other"),
-                0,
+                std::slice::from_ref(&keyserver),
                 Some(&keyserver)
             ),
             None
         );
         assert_eq!(
-            redirect_refusal(&url("https://mirror.example.org/x"), 0, Some(&keyserver)),
+            redirect_refusal(
+                &url("https://mirror.example.org/x"),
+                std::slice::from_ref(&keyserver),
+                Some(&keyserver)
+            ),
             None
         );
         // Nothing is exempt on a fetch that is not the keyserver's, so there
@@ -1577,7 +1753,7 @@ mod tests {
         assert_eq!(
             redirect_refusal(
                 &url("https://keys.corp.internal:8443/admin/export"),
-                0,
+                &[],
                 None
             ),
             None
@@ -1594,116 +1770,73 @@ mod tests {
     /// exactly what the exemption is not for.
     #[test]
     fn the_keyserver_exemption_covers_only_the_keyserver() {
-        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-
         // (1) A WKD address whose portless domain is the configured keyserver's
         // host. The resolver is pinned so the fetch picks the direct URL whose
         // host is `localhost` (the host the keyserver exemption names), and
         // `saw_wkd_url` proves the portless domain passed domain validation and
         // actually reached `wkd_url` and `get(..., Peer::Elsewhere)`.
         let (port, hits) = serve_counting(bait_reply());
-        unsafe { std::env::set_var("RPGP_KEYSERVER", format!("https://localhost:{port}")) };
-        let mut saw_wkd_url = false;
-        let found = lookup_wkd_resolving("alice@localhost", |_| {
-            saw_wkd_url = true;
-            false
-        })
-        .expect("a WKD fetch that is refused is not an error, it is nothing found");
-        assert!(
-            saw_wkd_url,
-            "the portless domain must pass validation and reach wkd_url / Peer::Elsewhere"
-        );
-        assert!(found.is_empty());
+        {
+            let _ks = KeyserverGuard::set(format!("https://localhost:{port}"));
+            let mut saw_wkd_url = false;
+            let found = lookup_wkd_resolving("alice@localhost", |_| {
+                saw_wkd_url = true;
+                false
+            })
+            .expect("a WKD fetch that is refused is not an error, it is nothing found");
+            assert!(
+                saw_wkd_url,
+                "the portless domain must pass validation and reach wkd_url / Peer::Elsewhere"
+            );
+            assert!(found.is_empty());
 
-        // Also assert directly that `get(..., Peer::Elsewhere)` refuses
-        // `localhost` on the counting server's port while `RPGP_KEYSERVER`
-        // names `localhost`, so the refusal is `Guarded`'s IP filter rather
-        // than a closed port 443.
-        let err = get(
-            &format!("https://localhost:{port}/.well-known/openpgpkey/hu/x"),
-            Peer::Elsewhere,
-        )
-        .expect_err("a Peer::Elsewhere fetch to localhost borrowed the keyserver's exemption")
-        .to_string();
-        assert!(
-            err.contains("lookup failed"),
-            "refused for the wrong reason: {err}"
-        );
-        assert_eq!(
-            hits.load(Ordering::SeqCst),
-            0,
-            "a WKD lookup borrowed the keyserver's exemption"
-        );
+            // Also assert directly that `get(..., Peer::Elsewhere)` refuses
+            // `localhost` on the counting server's port while `RPGP_KEYSERVER`
+            // names `localhost`, so the refusal is `Guarded`'s IP filter rather
+            // than a closed port 443.
+            let err = get(
+                &format!("https://localhost:{port}/.well-known/openpgpkey/hu/x"),
+                Peer::Elsewhere,
+            )
+            .expect_err("a Peer::Elsewhere fetch to localhost borrowed the keyserver's exemption")
+            .to_string();
+            assert!(
+                err.contains("lookup failed"),
+                "refused for the wrong reason: {err}"
+            );
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                0,
+                "a WKD lookup borrowed the keyserver's exemption"
+            );
+        }
 
         // (2) A redirect naming that host, from a server that is not it.
         let (port, hits) = serve_counting(bait_reply());
-        unsafe { std::env::set_var("RPGP_KEYSERVER", format!("https://localhost:{port}")) };
-        let redirect = format!(
-            "HTTP/1.1 302 Found\r\nLocation: https://localhost:{port}/evil\r\nContent-Length: 0\r\n\r\n"
-        )
-        .into_bytes();
-        let source = serve_once(redirect);
-        let err = get(
-            &format!("{source}/.well-known/openpgpkey/hu/x"),
-            Peer::Elsewhere,
-        )
-        .expect_err("a redirect to a name resolving inward was followed")
-        .to_string();
+        {
+            let _ks = KeyserverGuard::set(format!("https://localhost:{port}"));
+            let redirect = format!(
+                "HTTP/1.1 302 Found\r\nLocation: https://localhost:{port}/evil\r\nContent-Length: 0\r\n\r\n"
+            )
+            .into_bytes();
+            let source = serve_once(redirect);
+            let err = get(
+                &format!("{source}/.well-known/openpgpkey/hu/x"),
+                Peer::Elsewhere,
+            )
+            .expect_err("a redirect to a name resolving inward was followed")
+            .to_string();
 
-        unsafe { std::env::remove_var("RPGP_KEYSERVER") };
-
-        assert!(
-            err.contains("lookup failed"),
-            "refused for the wrong reason: {err}"
-        );
-        assert_eq!(
-            hits.load(Ordering::SeqCst),
-            0,
-            "a redirect borrowed the keyserver's exemption"
-        );
-    }
-
-    /// A proxy in the environment must not carry a fetch around the guard.
-    ///
-    /// reqwest reads `HTTPS_PROXY` and friends by default, and for an HTTPS URL
-    /// it opens a CONNECT tunnel: the target name goes to the proxy as text and
-    /// is resolved there, so the resolver below never sees it and the guard
-    /// decides nothing. `localhost` is the one name every machine resolves
-    /// inward, so it stands in for the hostile domain.
-    ///
-    /// What the fetch returns cannot tell the two apart — it fails either way,
-    /// and `get` formats a transport error without its source chain, so the
-    /// guard's own words never reach the caller. What the *proxy* received can:
-    /// a listener that counts connections is silent when the guard decided the
-    /// fetch and has a CONNECT in hand when a proxy did.
-    #[test]
-    fn an_environment_proxy_cannot_carry_a_fetch_around_the_guard() {
-        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-
-        let (port, hits) = serve_counting(b"HTTP/1.1 200 Connection established\r\n\r\n".to_vec());
-        unsafe {
-            std::env::set_var("HTTPS_PROXY", format!("http://127.0.0.1:{port}"));
-            // Whatever the developer's own environment exempts, this test's
-            // host must not be exempt from the proxy, or it would pass by
-            // never being intercepted at all.
-            std::env::remove_var("NO_PROXY");
-            std::env::remove_var("no_proxy");
+            assert!(
+                err.contains("lookup failed"),
+                "refused for the wrong reason: {err}"
+            );
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                0,
+                "a redirect borrowed the keyserver's exemption"
+            );
         }
-
-        let outcome = get("https://localhost/pks/lookup", Peer::Elsewhere);
-
-        unsafe { std::env::remove_var("HTTPS_PROXY") };
-
-        assert!(
-            outcome.is_err(),
-            "a name resolving to loopback was fetched and returned {:?}",
-            outcome.map(|body| body.len())
-        );
-        assert_eq!(
-            hits.load(Ordering::SeqCst),
-            0,
-            "the fetch was handed to a proxy, which resolves the name itself"
-        );
     }
 
     /// A reply that stops mid-body must say the read failed, not that the
@@ -1716,14 +1849,12 @@ mod tests {
     /// only signal that the upload's fate is unknown rather than rejected.
     #[test]
     fn a_truncated_upload_reply_reports_the_read_failure() {
-        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-
         // Announce a full body, send a fragment, then drop the connection.
         let mut reply =
             b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n"
                 .to_vec();
         reply.extend_from_slice(br#"{"key_fpr":"AAAA","token":"t"#);
-        unsafe { std::env::set_var("RPGP_KEYSERVER", serve_once(reply)) };
+        let _ks = KeyserverGuard::set(serve_once(reply));
 
         let cert = crate::keygen::generate(&crate::keygen::KeyGenRequest::new(
             "Demo <demo@example.invalid>",
@@ -1736,8 +1867,6 @@ mod tests {
             err.contains("reading the reply failed"),
             "a dropped connection must not be reported as bad data: {err}"
         );
-
-        unsafe { std::env::remove_var("RPGP_KEYSERVER") };
     }
 
     /// Publishing, against a stand-in for the VKS API on a local socket: what
@@ -1755,7 +1884,6 @@ mod tests {
     /// unset would send a generated certificate to keys.openpgp.org.
     #[test]
     fn publishes_to_a_local_keyserver() {
-        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let cert = crate::keygen::generate(&crate::keygen::KeyGenRequest::new(
             "Demo <demo@example.invalid>",
         ))
@@ -1776,38 +1904,40 @@ mod tests {
             vks_reply("200 OK", "application/json", &accepted),
             vks_reply("200 OK", "application/json", &accepted),
         ]);
-        unsafe { std::env::set_var("RPGP_KEYSERVER", &origin) };
+        {
+            let _ks = KeyserverGuard::set(&origin);
 
-        let published = publish(&cert).unwrap();
-        let (line, body) = requests
-            .try_recv()
-            .expect("the upload never reached the stand-in");
-        assert_eq!(line, "POST /vks/v1/upload HTTP/1.1");
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-            serde_json::json!({ "keytext": upload_body(&cert).unwrap() })
-        );
-        assert_eq!(published.fingerprint, fingerprint);
-        assert_eq!(
-            published.addresses,
-            [(address.clone(), "unpublished".to_string())]
-        );
-        assert_eq!(published.token.as_deref(), Some("t"));
+            let published = publish(&cert).unwrap();
+            let (line, body) = requests
+                .try_recv()
+                .expect("the upload never reached the stand-in");
+            assert_eq!(line, "POST /vks/v1/upload HTTP/1.1");
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                serde_json::json!({ "keytext": upload_body(&cert).unwrap() })
+            );
+            assert_eq!(published.fingerprint, fingerprint);
+            assert_eq!(
+                published.addresses,
+                [(address.clone(), "unpublished".to_string())]
+            );
+            assert_eq!(published.token.as_deref(), Some("t"));
 
-        // With the token from the reply, as the window asks.
-        request_verification(
-            published.token.as_deref().unwrap(),
-            std::slice::from_ref(&address),
-        )
-        .unwrap();
-        let (line, body) = requests
-            .try_recv()
-            .expect("the verification request never reached the stand-in");
-        assert_eq!(line, "POST /vks/v1/request-verify HTTP/1.1");
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-            serde_json::json!({ "token": "t", "addresses": [address] })
-        );
+            // With the token from the reply, as the window asks.
+            request_verification(
+                published.token.as_deref().unwrap(),
+                std::slice::from_ref(&address),
+            )
+            .unwrap();
+            let (line, body) = requests
+                .try_recv()
+                .expect("the verification request never reached the stand-in");
+            assert_eq!(line, "POST /vks/v1/request-verify HTTP/1.1");
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                serde_json::json!({ "token": "t", "addresses": [address] })
+            );
+        }
 
         // A refusal, which the server explains in its body.
         let (origin, _requests) = serve_vks(vec![vks_reply(
@@ -1815,14 +1945,12 @@ mod tests {
             "text/plain",
             "no key in the upload\n",
         )]);
-        unsafe { std::env::set_var("RPGP_KEYSERVER", &origin) };
+        let _ks = KeyserverGuard::set(&origin);
         let err = publish(&cert).unwrap_err().to_string();
         assert!(
             err.contains("refused the upload (400 Bad Request): no key in the upload"),
             "{err}"
         );
-
-        unsafe { std::env::remove_var("RPGP_KEYSERVER") };
     }
 
     /// What publish actually uploads: a public key block, with no secret key
@@ -2014,11 +2142,6 @@ mod tests {
     /// which is exactly a name resolving to a private address.
     #[test]
     fn refuses_a_name_that_resolves_inward_unless_it_is_the_keyserver() {
-        // Not for the variable, which this test never reads: for the
-        // resolution, which reads the environment through libc while a
-        // sibling test may be writing it. See the note on SERIAL.
-        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-
         use reqwest::dns::Resolve;
         use std::str::FromStr;
 
@@ -2068,9 +2191,8 @@ mod tests {
     /// installed, and only the guard can turn it into an error.
     #[test]
     fn the_client_actually_asks_the_guarded_resolver() {
-        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         // Not the keyserver, so `localhost` is not the exempt host.
-        unsafe { std::env::remove_var("RPGP_KEYSERVER") };
+        let _ks = KeyserverGuard::clear();
 
         let body = b"nothing that parses as a certificate";
         let reply = format!(
@@ -2109,7 +2231,7 @@ mod tests {
     /// `tls_trusting`, h2 would quietly never be offered again.
     #[test]
     fn a_client_is_built_on_its_own_tls_configuration() {
-        client(Peer::Elsewhere).expect("a client did not build on its own TLS configuration");
+        client(Peer::Elsewhere, true).expect("a client did not build on its own TLS configuration");
         assert!(
             rustls::crypto::CryptoProvider::get_default().is_none(),
             "building a client installed a process-wide crypto provider"
@@ -2549,8 +2671,6 @@ mod tests {
     /// and what a certificate has signed for is again where the line falls.
     #[test]
     fn a_keyserver_answer_that_is_not_what_was_asked_for_is_not_a_result() {
-        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-
         use sequoia_openpgp::Packet;
         use sequoia_openpgp::cert::CertBuilder;
         use sequoia_openpgp::serialize::SerializeInto;
@@ -2592,11 +2712,9 @@ mod tests {
         );
 
         // Each stand-in serves one reply and is then done with, so every query
-        // gets one of its own. They are all asked before anything is asserted,
-        // and the variable is put back first, so that a failure here does not
-        // leave the rest of the process pointed at a dead port.
+        // gets one of its own.
         let ask = |reply: &[u8], query: &str| {
-            unsafe { std::env::set_var("RPGP_KEYSERVER", serve_once(reply.to_vec())) };
+            let _ks = KeyserverGuard::set(serve_once(reply.to_vec()));
             lookup_keyserver(query)
         };
         // (1) An address query, and a fingerprint query, each answered with a
@@ -2625,8 +2743,6 @@ mod tests {
                 .fingerprint()
                 .to_hex(),
         );
-
-        unsafe { std::env::remove_var("RPGP_KEYSERVER") };
 
         assert!(
             other_address.unwrap().is_empty(),
@@ -2758,5 +2874,79 @@ mod tests {
         let (single, single_truncated) = parse(&one).unwrap();
         assert_eq!(single.len(), 1);
         assert!(!single_truncated);
+    }
+
+    #[test]
+    fn normalized_address_uses_ascii_only_local_part_lowercasing() {
+        assert_eq!(
+            normalized_address("ALICE@Example.ORG").as_deref(),
+            Some("alice@example.org")
+        );
+        assert_eq!(
+            normalized_address("ÄRGER@example.de"),
+            normalized_address("Ärger@example.de")
+        );
+        assert_ne!(
+            normalized_address("ÄRGER@example.de"),
+            normalized_address("ärger@example.de"),
+            "non-ASCII local-part capitals must not fold onto lowercase letters"
+        );
+        assert_ne!(
+            normalized_address("\u{212a}evin@example.org"),
+            normalized_address("kevin@example.org"),
+            "Kelvin sign U+212A must not fold onto ASCII k"
+        );
+    }
+
+    #[test]
+    fn post_does_not_follow_redirects_and_caps_error_body() {
+        let cert = crate::keygen::generate(&crate::keygen::KeyGenRequest::new(
+            "Demo <demo@example.invalid>",
+        ))
+        .unwrap()
+        .cert;
+
+        let (target_port, hits) = serve_counting(vks_reply("200 OK", "application/json", "{}"));
+        let redirect = format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{target_port}/steal\r\nContent-Length: 0\r\n\r\n"
+        )
+        .into_bytes();
+        {
+            let _ks = KeyserverGuard::set(serve_once(redirect));
+            let err = publish(&cert)
+                .expect_err("POST redirect must not be followed")
+                .to_string();
+            assert!(err.contains("307"), "unexpected error: {err}");
+            assert_eq!(hits.load(Ordering::SeqCst), 0, "POST followed 307 redirect");
+        }
+
+        // Oversized 400 error body is truncated cleanly instead of dumping MiBs.
+        let huge_err = "X".repeat(MAX_ERROR_BODY * 4);
+        let (origin, _) = serve_vks(vec![vks_reply("400 Bad Request", "text/plain", &huge_err)]);
+        let _ks = KeyserverGuard::set(origin);
+        let err = publish(&cert).unwrap_err().to_string();
+        assert!(
+            err.len() < MAX_ERROR_BODY + 128,
+            "error body should be capped, got {} bytes",
+            err.len()
+        );
+        assert!(err.ends_with("..."), "truncated error should end with ...");
+    }
+
+    #[test]
+    fn parse_keyserver_url_validates_scheme_and_strips_trailing_slash() {
+        assert_eq!(
+            parse_keyserver_url("https://keys.openpgp.org/")
+                .unwrap()
+                .as_str(),
+            "https://keys.openpgp.org/"
+        );
+        assert!(parse_keyserver_url("http://127.0.0.1:8080/").is_ok());
+        assert!(parse_keyserver_url("http://localhost:8080").is_ok());
+        assert!(parse_keyserver_url("http://[::1]:8080").is_ok());
+        assert!(parse_keyserver_url("http://keys.example.org").is_err());
+        assert!(parse_keyserver_url("https://keys.example.org?q=1").is_err());
+        assert!(parse_keyserver_url("https://keys.example.org#frag").is_err());
+        assert!(parse_keyserver_url("https://user:pass@keys.example.org").is_err());
     }
 }

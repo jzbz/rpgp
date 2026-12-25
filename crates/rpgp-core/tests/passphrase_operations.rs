@@ -84,9 +84,14 @@ fn add_and_revoke_a_user_id() {
         let fingerprint = cert.fingerprint().to_hex();
         const SECOND: &str = "Alice <alice@example.net>";
 
-        lifecycle::add_user_id(store, &fingerprint, SECOND, Some(PASSPHRASE))
+        let added = lifecycle::add_user_id(store, &fingerprint, SECOND, Some(PASSPHRASE))
             .map_err(|e| format!("add_user_id: {e}"))?;
-        lifecycle::revoke_user_id(
+        let added_uids = rpgp_core::cert::user_ids(&added);
+        assert!(
+            added_uids.iter().any(|u| u.text == SECOND && !u.revoked),
+            "added user ID must be present and live: {added_uids:?}"
+        );
+        let revoked = lifecycle::revoke_user_id(
             store,
             &fingerprint,
             SECOND,
@@ -94,6 +99,11 @@ fn add_and_revoke_a_user_id() {
             Some(PASSPHRASE),
         )
         .map_err(|e| format!("revoke_user_id: {e}"))?;
+        let revoked_uids = rpgp_core::cert::user_ids(&revoked);
+        assert!(
+            revoked_uids.iter().any(|u| u.text == SECOND && u.revoked),
+            "revoked user ID must be marked revoked: {revoked_uids:?}"
+        );
         Ok(())
     });
 }
@@ -111,7 +121,7 @@ fn revoke_a_subkey() {
             .fingerprint()
             .to_hex();
 
-        lifecycle::revoke_subkey(
+        let revoked = lifecycle::revoke_subkey(
             store,
             &cert.fingerprint().to_hex(),
             &subkey,
@@ -120,6 +130,13 @@ fn revoke_a_subkey() {
             Some(PASSPHRASE),
         )
         .map_err(|e| format!("revoke_subkey: {e}"))?;
+        let subkeys = rpgp_core::cert::subkeys(&revoked);
+        assert!(
+            subkeys
+                .iter()
+                .any(|k| k.fingerprint.eq_ignore_ascii_case(&subkey) && k.revoked),
+            "revoked subkey {subkey} must be marked revoked: {subkeys:?}"
+        );
         Ok(())
     });
 }
@@ -149,7 +166,7 @@ fn certify_and_retract() {
         let (certifier, target) = (alice.fingerprint().to_hex(), bob.fingerprint().to_hex());
         let user_ids = vec!["Bob <bob@example.org>".to_string()];
 
-        certify::certify(
+        let certified = certify::certify(
             store,
             &certify::CertifyRequest {
                 certifier: certifier.clone(),
@@ -163,8 +180,14 @@ fn certify_and_retract() {
             },
         )
         .map_err(|e| format!("certify: {e}"))?;
+        let after_certify = certify::certifications(store, &certified)
+            .map_err(|e| format!("certifications: {e}"))?;
+        assert!(
+            !certify::withdrawable(&after_certify).is_empty(),
+            "certification must stand and be withdrawable: {after_certify:?}"
+        );
 
-        revoke::revoke_certification(
+        let withdrawn = revoke::revoke_certification(
             store,
             &certifier,
             &target,
@@ -174,6 +197,12 @@ fn certify_and_retract() {
             Some(PASSPHRASE),
         )
         .map_err(|e| format!("revoke_certification: {e}"))?;
+        let after_withdraw = certify::certifications(store, &withdrawn)
+            .map_err(|e| format!("certifications after withdraw: {e}"))?;
+        assert!(
+            certify::withdrawable(&after_withdraw).is_empty(),
+            "withdrawn certification must no longer be withdrawable: {after_withdraw:?}"
+        );
         Ok(())
     });
 }

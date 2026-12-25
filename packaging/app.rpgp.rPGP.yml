@@ -91,8 +91,8 @@ modules:
       env:
         CARGO_NET_OFFLINE: 'true'
     build-commands:
-      - cargo --offline fetch --manifest-path Cargo.toml --verbose
-      - cargo --offline build --release --verbose -p rpgp-gui
+      - cargo --offline fetch --locked --manifest-path Cargo.toml --verbose
+      - cargo --offline build --locked --release --verbose -p rpgp-gui
       - install -Dm755 target/release/rpgp /app/bin/rpgp
       - install -Dm644 crates/rpgp-gui/desktop/app.rpgp.rPGP.desktop
         /app/share/applications/app.rpgp.rPGP.desktop

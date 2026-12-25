@@ -323,12 +323,21 @@ pub fn decrypt_to_memory(
     passwords: &[&str],
     plaintext: &mut Vec<u8>,
 ) -> Result<VerifyResult> {
+    let initial_len = plaintext.len();
     let mut sink = Bounded {
-        inner: plaintext,
-        written: 0,
+        inner: &mut *plaintext,
+        written: initial_len,
         limit: MAX_IN_MEMORY_PLAINTEXT,
     };
-    decrypt(store, ciphertext, passwords, &mut sink)
+    let result = decrypt(store, ciphertext, passwords, &mut sink);
+    if result.is_err() {
+        // Wipe any partial/unauthenticated plaintext written before failure,
+        // preserving whatever prefix the caller already held before `initial_len`.
+        use zeroize::Zeroize as _;
+        plaintext[initial_len..].zeroize();
+        plaintext.truncate(initial_len);
+    }
+    result
 }
 
 /// Decrypt a message, verifying any signatures against the store.
@@ -382,7 +391,12 @@ pub fn decrypt_stream<R: std::io::Read + Send + Sync>(
         let mut verifier = VerifierBuilder::from_reader(reader)?
             .with_policy(policy.verification(), None, helper)
             .map_err(as_made)?;
-        std::io::copy(&mut verifier, &mut sink).map_err(|e| Error::io("verifying message", e))?;
+        if let Err(e) = std::io::copy(&mut verifier, &mut sink) {
+            if let Some(made) = verifier.into_helper().last_error {
+                return Err(made);
+            }
+            return Err(Error::io("verifying message", e));
+        }
 
         let helper = verifier.into_helper();
         return Ok(VerifyResult {
@@ -395,7 +409,12 @@ pub fn decrypt_stream<R: std::io::Read + Send + Sync>(
     let mut decryptor = DecryptorBuilder::from_reader(reader)?
         .with_policy(policy.verification(), None, helper)
         .map_err(as_made)?;
-    std::io::copy(&mut decryptor, &mut sink).map_err(|e| Error::io("decrypting message", e))?;
+    if let Err(e) = std::io::copy(&mut decryptor, &mut sink) {
+        if let Some(made) = decryptor.into_helper().last_error {
+            return Err(made);
+        }
+        return Err(Error::io("decrypting message", e));
+    }
 
     let helper = decryptor.into_helper();
     Ok(VerifyResult {
@@ -658,16 +677,41 @@ struct Helper<'a> {
     /// Set from the message structure, not from whether decrypt() ran: a
     /// message encrypted only to a password we do not hold still had a layer.
     encrypted: bool,
-    /// What the sender's Argon2 parameters may still cost, for this whole
-    /// message rather than for one of its encryption containers. See
+    /// What the sender's Argon2 parameters may still cost for untrusted SKESKs,
+    /// across this whole message rather than for one encryption container. See
     /// [`Argon2Budget`].
     argon2: Argon2Budget,
+    /// Separate whole-message Argon2 budget for unlocking local secret keys so
+    /// untrusted SKESKs cannot exhaust local unlock capacity (and vice versa).
+    local_argon2: Argon2Budget,
     /// What the sender's Iterated+Salted S2K parameters may still cost, for
     /// this whole message across nested encryption containers. See
     /// [`IteratedBudget`].
     iterated: IteratedBudget,
-    /// Signature packets seen so far in this message, capped in [`VerificationHelper::inspect`].
+    /// Signature packets (including unknown/malformed Tag::Signature packets)
+    /// seen so far in this message, capped in [`VerificationHelper::inspect`].
     signature_packets: usize,
+    /// One-pass signature packets seen so far in this message, capped alongside
+    /// [`Self::signature_packets`].
+    one_pass_sig_packets: usize,
+    /// Memoised local secret keys loaded once per message across nested layers.
+    secrets: Option<Vec<Cert>>,
+    /// Memoised public certificates loaded once per message across nested layers.
+    public_certs: Option<Vec<crate::store::CertRef>>,
+    /// Local secret keys already unlocked during this message (zeroized on drop
+    /// by Sequoia's `Protected`), avoiding redundant S2K work across nested
+    /// encryption containers.
+    unlocked_keys: HashMap<Fingerprint, Key<key::SecretParts, key::UnspecifiedRole>>,
+    /// `(key_fingerprint, password_index)` pairs that already failed to unlock
+    /// (or were refused by budget), avoiding redundant S2K work across nested
+    /// layers. `None` represents the empty/no-passphrase attempt.
+    failed_unlocks: HashSet<(Fingerprint, Option<usize>)>,
+    /// Keys whose passphrase succeeded but whose decrypted key material proved
+    /// unusable, memoised across nested layers.
+    unusable_keys: HashMap<Fingerprint, crate::error::Unusable>,
+    /// Typed [`Error`] produced by [`Helper::decrypt`] so nested failures
+    /// surfaced through `io::Read` during `std::io::copy` retain their variant.
+    last_error: Option<Error>,
 }
 
 impl<'a> Helper<'a> {
@@ -684,9 +728,47 @@ impl<'a> Helper<'a> {
             decrypted_with: None,
             encrypted: false,
             argon2: Argon2Budget::new(),
+            local_argon2: Argon2Budget::new(),
             iterated: IteratedBudget::new(),
             signature_packets: 0,
+            one_pass_sig_packets: 0,
+            secrets: None,
+            public_certs: None,
+            unlocked_keys: HashMap::new(),
+            failed_unlocks: HashSet::new(),
+            unusable_keys: HashMap::new(),
+            last_error: None,
         }
+    }
+
+    fn record_and_err(&mut self, err: Error) -> anyhow::Error {
+        match &err {
+            Error::AgentRefused { name, reason } => {
+                self.last_error = Some(Error::AgentRefused {
+                    name: name.clone(),
+                    reason: reason.clone(),
+                });
+            }
+            Error::KeyLocked {
+                name,
+                tried,
+                or_password,
+            } => {
+                self.last_error = Some(Error::KeyLocked {
+                    name: name.clone(),
+                    tried: *tried,
+                    or_password: *or_password,
+                });
+            }
+            Error::KeyUnusable { name, why } => {
+                self.last_error = Some(Error::KeyUnusable {
+                    name: name.clone(),
+                    why: why.clone(),
+                });
+            }
+            _ => {}
+        }
+        err.into()
     }
 }
 
@@ -698,11 +780,21 @@ const MAX_VERIFICATION_ISSUERS: usize = 128;
 
 impl VerificationHelper for Helper<'_> {
     fn inspect(&mut self, pp: &sequoia_openpgp::parse::PacketParser<'_>) -> anyhow::Result<()> {
-        if matches!(pp.packet, sequoia_openpgp::Packet::Signature(_)) {
+        // Match by packet tag rather than `Packet::Signature(_)` so malformed
+        // or unsupported-version `Packet::Unknown(Tag::Signature)` packets are
+        // counted against the same ceiling, and bound `OnePassSig` packets too.
+        if pp.packet.tag() == sequoia_openpgp::packet::Tag::Signature {
             self.signature_packets += 1;
             if self.signature_packets > MAX_SIGNATURES {
                 return Err(anyhow::anyhow!(
                     "this message carries more than {MAX_SIGNATURES} signatures, more than rpgp will verify"
+                ));
+            }
+        } else if matches!(pp.packet, sequoia_openpgp::Packet::OnePassSig(_)) {
+            self.one_pass_sig_packets += 1;
+            if self.one_pass_sig_packets > MAX_SIGNATURES {
+                return Err(anyhow::anyhow!(
+                    "this message carries more than {MAX_SIGNATURES} one-pass signatures, more than rpgp will verify"
                 ));
             }
         }
@@ -722,9 +814,9 @@ impl VerificationHelper for Helper<'_> {
         // Sequoia walks the candidates and stops at the first signature that
         // checks out, so the rejected ones cost only the attempt.
         //
-        // A signer we do not have is still not an error here: it surfaces as
-        // a MissingKey verification error in `check`, which is a better
-        // message than aborting the whole read.
+        // A signer we do not have is still not an error here: `lookup_all`
+        // returns an empty vec for `NotFound`, surfacing as MissingKey in
+        // `check`, while real store I/O or index errors propagate.
         let mut certs: Vec<Cert> = Vec::new();
         let mut seen_fps: HashSet<Fingerprint> = HashSet::new();
         let mut seen_ids: HashSet<String> = HashSet::new();
@@ -736,7 +828,7 @@ impl VerificationHelper for Helper<'_> {
             if seen_ids.len() >= MAX_VERIFICATION_ISSUERS {
                 break;
             }
-            for cert in self.store.lookup_all(&key).unwrap_or_default() {
+            for cert in self.store.lookup_all(&key)? {
                 // Deduplicated across the whole list rather than per issuer:
                 // two issuers in one message can pull in the same certificate.
                 if seen_fps.insert(cert.fingerprint()) {
@@ -761,6 +853,11 @@ impl VerificationHelper for Helper<'_> {
                 MessageLayer::SignatureGroup { results } => results,
             };
             for result in results {
+                if self.signatures.len() >= MAX_SIGNATURES {
+                    return Err(anyhow::anyhow!(
+                        "this message carries more than {MAX_SIGNATURES} signatures, more than rpgp will verify"
+                    ));
+                }
                 self.signatures.push(match result {
                     Ok(good) => {
                         let cert = good.ka.cert();
@@ -887,12 +984,12 @@ impl Argon2Budget {
     /// SKESK, v4 and v6, with `S2K::default()`, and GnuPG 2.4.9 does the same
     /// and offers no way to ask for anything else — `--s2k-mode` accepts 0, 1
     /// and 3, and there is no 4. Both of those are `Iterated`, whose cost its
-    /// own encoding already caps at 0x3e00000 bytes of hashing. Argon2 is the
-    /// one S2K whose price the sender sets, and sequoia bounds neither `t` nor
-    /// `m`: it reads both as raw octets and hands them to `argon2`, whose own
-    /// maxima are `u32::MAX`, so without this the only thing between a message
-    /// and several gigabytes held for minutes is that the allocation might
-    /// fail.
+    /// own encoding already caps at 0x3e00000 bytes of hashing (and which
+    /// [`IteratedBudget`] caps across the whole message). Argon2 is the one S2K
+    /// whose price the sender sets freely; Sequoia's default policy allows up
+    /// to `t <= 32, m <= 21` per attempt with no whole-message ceiling, so
+    /// [`Argon2Budget`] bounds both per-attempt work (`t * 2^m <= 2^21`) and
+    /// cumulative work across every packet, password, and nested container.
     ///
     /// `p`, the degree of parallelism, is deliberately not part of the price.
     /// It divides the same 2^`m` KiB into lanes rather than adding any, and
@@ -1049,6 +1146,7 @@ impl DecryptionHelper for Helper<'_> {
         decrypt: &mut dyn FnMut(Option<SymmetricAlgorithm>, &SessionKey) -> bool,
     ) -> anyhow::Result<Option<Cert>> {
         let policy = policy();
+        self.last_error = None;
 
         // A real message carries one session-key packet per recipient plus one
         // per password — single digits. Every loop below is O(packets × keys)
@@ -1104,11 +1202,14 @@ impl DecryptionHelper for Helper<'_> {
         // A PKESK names the *subkey* it was encrypted to, and a wildcard
         // recipient names nothing at all, so there is no lookup by primary
         // fingerprint to be done here: walk the secret keys we hold and match
-        // on key handles.
+        // on key handles. Loaded once per message and memoised across nested
+        // encryption containers.
         // Not unwrap_or_default: an unreadable secrets directory is a
         // different failure from an empty one, and reporting it as "no key
         // opens this message" sent the user looking at the wrong thing.
-        let secrets = self.store.secret_certs()?;
+        if self.secrets.is_none() {
+            self.secrets = Some(self.store.secret_certs()?);
+        }
 
         // The first key here that a packet names, that is protected by a
         // passphrase, and that nothing offered opened. Kept for the error at
@@ -1122,12 +1223,16 @@ impl DecryptionHelper for Helper<'_> {
         // passphrase that was right did not unlock it.
         let mut unusable: Option<Error> = None;
 
+        // First budget refusal (either on a local Argon2 secret key or on an
+        // untrusted SKESK), surfaced if nothing else opens the message.
+        let mut too_expensive: Option<anyhow::Error> = None;
+
         // Keys outside, packets inside. The other way round re-derived every
         // protected key's passphrase once per packet, so the cost was
         // (packets × keys) key derivations rather than (keys) — which is what
-        // made padding worth doing. The same set of keys is unlocked either
-        // way, just once each.
-        for cert in &secrets {
+        // made padding worth doing. Unlocked keys and failed attempts are also
+        // cached on `Helper` so nested containers never repeat S2K derivations.
+        for cert in self.secrets.as_deref().unwrap_or(&[]) {
             let Ok(valid) = cert.with_policy(&policy, None) else {
                 continue;
             };
@@ -1154,26 +1259,63 @@ impl DecryptionHelper for Helper<'_> {
                     continue;
                 }
 
-                // try_unlock, not unlock: this walks every key the message
-                // might be addressed to, so one that will not open is a
-                // reason to try the next rather than to fail the decrypt.
-                // `None` first, which is what opens a key with no
-                // passphrase, then each secret the caller offered, as far as
-                // the first that opens the key or finds it cannot be used.
-                let unlocked = std::iter::once(None)
-                    .chain(self.passwords.iter().map(|p| Some(p.as_str())))
-                    .map(|p| {
+                let key_fp = ka.key().fingerprint();
+                let mut local_over_budget = false;
+
+                // Reuse a cached unlock result from an outer container before
+                // running `try_unlock` again.
+                let unlocked = if let Some(cached) = self.unlocked_keys.get(&key_fp) {
+                    Ok(Some(cached.clone()))
+                } else if let Some(why) = self.unusable_keys.get(&key_fp) {
+                    Err(why.clone())
+                } else {
+                    // `None` first, which is what opens a key with no
+                    // passphrase, then each secret the caller offered, as far
+                    // as the first that opens the key or finds it cannot be
+                    // used.
+                    let mut outcome: std::result::Result<
+                        Option<Key<key::SecretParts, key::UnspecifiedRole>>,
+                        crate::error::Unusable,
+                    > = Ok(None);
+                    let candidates = std::iter::once((None, None)).chain(
+                        self.passwords
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, p)| (Some(idx), Some(p.as_str()))),
+                    );
+                    for (pwd_idx, p) in candidates {
+                        if self.failed_unlocks.contains(&(key_fp.clone(), pwd_idx)) {
+                            continue;
+                        }
                         if p.is_some()
                             && let sequoia_openpgp::packet::key::SecretKeyMaterial::Encrypted(enc) =
                                 ka.key().secret()
-                            && self.argon2.charge_s2k(enc.s2k()).is_err()
+                            && let Err(price) = self.local_argon2.charge_s2k(enc.s2k())
                         {
-                            return Ok(None);
+                            too_expensive.get_or_insert(price);
+                            local_over_budget = true;
+                            self.failed_unlocks.insert((key_fp.clone(), pwd_idx));
+                            continue;
                         }
-                        crate::secret::try_unlock(ka.key().clone(), p)
-                    })
-                    .find(|tried| !matches!(tried, Ok(None)))
-                    .unwrap_or(Ok(None));
+                        match crate::secret::try_unlock(ka.key().clone(), p) {
+                            Ok(Some(key)) => {
+                                self.unlocked_keys.insert(key_fp.clone(), key.clone());
+                                outcome = Ok(Some(key));
+                                break;
+                            }
+                            Err(why) => {
+                                self.unusable_keys.insert(key_fp.clone(), why.clone());
+                                outcome = Err(why);
+                                break;
+                            }
+                            Ok(None) => {
+                                self.failed_unlocks.insert((key_fp.clone(), pwd_idx));
+                            }
+                        }
+                    }
+                    outcome
+                };
+
                 // Only a key a packet names is reported, locked or unusable.
                 // One that names no key could be for anybody, and asking for
                 // the passphrase of every protected key here on account of a
@@ -1202,9 +1344,12 @@ impl DecryptionHelper for Helper<'_> {
                         // Nor a GnuPG stub, which is encrypted as far as
                         // Sequoia can tell but has no passphrase, being where
                         // a card key's secret is not; the agent below is how
-                        // that one opens.
+                        // that one opens. Also skip reporting `KeyLocked` when
+                        // the key was skipped solely because its Argon2 S2K
+                        // exceeded `local_argon2`: `too_expensive` reports why.
                         let secret = ka.key().secret();
-                        if locked.is_none()
+                        if !local_over_budget
+                            && locked.is_none()
                             && secret.is_encrypted()
                             && crate::secret::is_usable(secret)
                             && named()
@@ -1254,21 +1399,26 @@ impl DecryptionHelper for Helper<'_> {
         // message that a cheaper envelope, or the card key the agent loop
         // below asks about, would still open. The price is remembered and
         // reported at the end if nothing does.
-        let mut too_expensive = None;
+        let mut tried_skesk = false;
         if !skesks.is_empty() && !self.passwords.is_empty() {
-            // `Argon2Budget` enforces the per-attempt and whole-message
-            // ceiling above. `StandardPolicy`'s own Argon2 default caps `m` at
-            // 20 (1 GiB), one step below RFC 9580's `t = 1, m = 21` (2 GiB)
-            // recommendation that `Argon2Budget` admits, so widen it for that
-            // single point while keeping Sequoia's ceiling as a fallback for
-            // any future SKESK variant whose S2K `Argon2Budget` cannot inspect.
+            // Clear `StandardPolicy`'s built-in Argon2 default (`t <= 32, m <= 21`)
+            // before installing our `SKESK` limits so any future `SKESK`
+            // variant whose S2K `Argon2Budget` cannot inspect is still held to
+            // `MAX_ARGON2_WORK` (`t * 2^m <= 2^21`, including RFC 9580's
+            // `t = 1, m = 21` and `t = 3, m = 16`).
             let mut skesk_policy = crate::policy();
-            skesk_policy.limit_argon2(Argon2Limit::new(
-                Some(S2KContext::SKESK),
-                1,
-                None,
-                MAX_ARGON2_M,
-            ));
+            skesk_policy.clear_argon2_limits();
+            for m in 0..=MAX_ARGON2_M {
+                let max_t = (MAX_ARGON2_WORK >> m).min(u64::from(u8::MAX)) as u8;
+                if max_t > 0 {
+                    skesk_policy.limit_argon2(Argon2Limit::new(
+                        Some(S2KContext::SKESK),
+                        max_t,
+                        None,
+                        m,
+                    ));
+                }
+            }
             for candidate in &self.passwords {
                 let password = Password::from(candidate.as_str());
                 for skesk in skesks {
@@ -1280,10 +1430,12 @@ impl DecryptionHelper for Helper<'_> {
                         too_expensive.get_or_insert(price);
                         continue;
                     }
+                    tried_skesk = true;
                     if let Ok((algo, session_key)) =
                         skesk.decrypt_with_policy(&password, &skesk_policy)
                         && decrypt(algo, &session_key)
                     {
+                        self.decrypted_with = None;
                         return Ok(None);
                     }
                 }
@@ -1302,9 +1454,12 @@ impl DecryptionHelper for Helper<'_> {
         // started for nothing, with a certificate that would not parse
         // reported in place of the password.
         if !pkesks.is_empty() {
-            // Read once, not once per packet: certs() parses every certificate
-            // it returns.
-            let certs = self.store.certs()?;
+            // Read once per message and memoise across nested containers:
+            // certs() parses every certificate it returns.
+            if self.public_certs.is_none() {
+                self.public_certs = Some(self.store.certs()?);
+            }
+            let certs = self.public_certs.as_deref().unwrap_or(&[]);
 
             // The agent's listing, fetched once and only when some key in the
             // store could open some packet here. An unreachable agent is not
@@ -1315,12 +1470,13 @@ impl DecryptionHelper for Helper<'_> {
                 crate::agent::decryption_attempts(pkesks, certs.iter().map(|c| &**c), || {
                     crate::agent::keys().unwrap_or_default()
                 });
-            if let Some(cert) = through_agent(&attempts, sym_algo, decrypt, crate::agent::signer)? {
+            let opened = match through_agent(&attempts, sym_algo, decrypt, crate::agent::signer) {
+                Ok(cert) => cert.cloned(),
+                Err(err) => return Err(self.record_and_err(err)),
+            };
+            if let Some(cert) = opened {
                 self.decrypted_with = Some(cert.fingerprint().to_hex());
-                // The one place a caller genuinely needs an owned Cert:
-                // DecryptionHelper returns it by value. Exactly one clone, of
-                // the certificate that opened the message.
-                return Ok(Some(cert.clone()));
+                return Ok(Some(cert));
             }
         }
 
@@ -1330,23 +1486,23 @@ impl DecryptionHelper for Helper<'_> {
         // saying that what was entered does not unlock some other key would
         // send them back to a passphrase that is right.
         if let Some(error) = unusable {
-            return Err(error.into());
+            return Err(self.record_and_err(error));
         }
 
         // A key the message names, here and locked, comes first: its
         // passphrase is what opens the message, where the price below only
         // says why one way in was not tried.
         if let Some(name) = locked {
-            return Err(Error::KeyLocked {
+            return Err(self.record_and_err(Error::KeyLocked {
                 name,
                 tried: !self.passwords.is_empty(),
                 // The message's password would have done as well, and what
                 // was entered, which Decrypt / Verify offers as both, did not
-                // open it either. Not where an envelope was passed over as too
-                // dear: what was entered was never tried as its password.
-                or_password: !skesks.is_empty() && too_expensive.is_none(),
-            }
-            .into());
+                // open it either. When passwords were offered and every SKESK
+                // was skipped as over-budget (`!tried_skesk`), what was entered
+                // was never tried as a message password.
+                or_password: !skesks.is_empty() && (self.passwords.is_empty() || tried_skesk),
+            }));
         }
 
         // What an envelope cost beats "no password opens this message", which
@@ -1426,11 +1582,11 @@ fn through_agent<'a, D: Decryptor>(
         {
             return Ok(Some(attempt.cert));
         }
-        if let Some(reason) = pair.refusal.take() {
-            if attempt.refusal_is_final() {
-                return Err(refused(attempt, reason));
+        if let Some(refusal) = pair.refusal.take() {
+            if refusal.always_final || attempt.refusal_is_final() {
+                return Err(refused(attempt, refusal.reason));
             }
-            passed_over.get_or_insert_with(|| refused(attempt, reason));
+            passed_over.get_or_insert_with(|| refused(attempt, refusal.reason));
         }
     }
     match passed_over {
@@ -1443,7 +1599,7 @@ fn through_agent<'a, D: Decryptor>(
 /// agent's answer when it refused. See [`through_agent`].
 struct Answering<D> {
     agent: D,
-    refusal: Option<String>,
+    refusal: Option<crate::agent::AgentRefusal>,
 }
 
 impl<D: Decryptor> Decryptor for Answering<D> {
@@ -1459,8 +1615,8 @@ impl<D: Decryptor> Decryptor for Answering<D> {
         self.agent
             .decrypt(ciphertext, plaintext_len)
             .inspect_err(|error| {
-                if let Some(reason) = crate::agent::refusal(error) {
-                    self.refusal = Some(reason);
+                if let Some(refusal) = crate::agent::refusal(error) {
+                    self.refusal = Some(refusal);
                 }
             })
     }
@@ -1555,6 +1711,10 @@ fn first_armor_header(data: &[u8]) -> Option<&[u8]> {
 
 /// Whether `data` begins as an RFC 9580 cleartext-signed message rather than
 /// binary OpenPGP or an armored `PGP MESSAGE`.
+pub fn is_cleartext_signed(data: &[u8]) -> bool {
+    is_cleartext_signed_bytes(data)
+}
+
 fn is_cleartext_signed_bytes(data: &[u8]) -> bool {
     if classify_binary(data).is_some() {
         return false;
@@ -1628,7 +1788,7 @@ fn entry_exists(path: &Path) -> bool {
 }
 
 fn free_name(path: PathBuf) -> PathBuf {
-    free_name_with(path, Path::exists)
+    free_name_with(path, entry_exists)
 }
 
 fn free_name_with(path: PathBuf, occupied: impl Fn(&Path) -> bool) -> PathBuf {
@@ -2243,6 +2403,7 @@ mod tests {
         // The honest message opens.
         let mut out = Vec::new();
         assert!(decrypt_to_memory(&store, &ciphertext, &[], &mut out).is_ok());
+        assert_eq!(out, b"hello");
 
         // Now pad it. Duplicating the one real PKESK is enough: every copy
         // has to be tried, and the count is all the guard looks at.
@@ -3915,11 +4076,15 @@ mod tests {
         let link = project.join("release.tar.gz.sig");
         std::os::unix::fs::symlink(&planted, &link).unwrap();
 
-        // free_name follows the link and finds nothing either, so the name
-        // the GUI would use is the link's.
+        // `free_name` inspects entries via `symlink_metadata`, so `signature_name`
+        // steps around the dangling symlink rather than aiming at it.
         let output = signature_name(&input);
-        assert_eq!(output, link);
-        let error = sign_detached_file(&alice, None, &input, &output, Existing::Refuse)
+        assert_ne!(output, link);
+        assert_eq!(output, project.join("release.tar.gz (1).sig"));
+
+        // Passing the dangling symlink path directly is still refused without
+        // writing through it.
+        let error = sign_detached_file(&alice, None, &input, &link, Existing::Refuse)
             .expect_err("a symlink at the name must be refused");
         assert!(error.to_string().contains("already exists"), "{error}");
         assert!(
@@ -4403,6 +4568,7 @@ mod tests {
             .map(|key| crate::agent::AgentKey {
                 keygrip: sequoia_ipc::Keygrip::of(key.mpis()).unwrap().to_string(),
                 card_serial: None,
+                on_card: false,
             })
             .collect()
     }
@@ -5392,6 +5558,108 @@ mod tests {
         assert!(
             err.to_string().contains("more than"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn verification_rejects_unknown_signature_tag_and_one_pass_sig_floods() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("certs.d"), dir.path().join("secrets")).unwrap();
+
+        // Build >MAX_SIGNATURES raw Tag::Signature packets with an unsupported
+        // version byte (99) so Sequoia parses each as `Packet::Unknown(Tag::Signature)`.
+        // Wrap in ASCII armor so Sequoia's auto-dearmor does not reject the
+        // first unknown-version packet as non-OpenPGP before reaching `inspect`.
+        let mut raw_unknown = Vec::new();
+        for _ in 0..=MAX_SIGNATURES {
+            raw_unknown.extend_from_slice(&[0x88, 0x04, 99, 0, 0, 0]);
+        }
+        let mut writer = sequoia_openpgp::armor::Writer::new(
+            Vec::new(),
+            sequoia_openpgp::armor::Kind::Signature,
+        )
+        .unwrap();
+        writer.write_all(&raw_unknown).unwrap();
+        let unknown_sig_flood = writer.finalize().unwrap();
+        let err = verify_detached(&store, &unknown_sig_flood, b"hello")
+            .expect_err("unknown Tag::Signature flood must be rejected");
+        assert!(
+            err.to_string().contains("more than"),
+            "unexpected error: {err}"
+        );
+
+        // Build >MAX_SIGNATURES OnePassSig packets followed by a literal packet.
+        let mut ops_flood = Vec::new();
+        for i in 0..=MAX_SIGNATURES {
+            let mut ops = sequoia_openpgp::packet::one_pass_sig::OnePassSig3::new(
+                sequoia_openpgp::types::SignatureType::Binary,
+            );
+            ops.set_last(i == MAX_SIGNATURES);
+            sequoia_openpgp::serialize::Serialize::serialize(
+                &sequoia_openpgp::Packet::from(ops),
+                &mut ops_flood,
+            )
+            .unwrap();
+        }
+        let err = verify_inline(&store, &ops_flood)
+            .expect_err("OnePassSig flood past MAX_SIGNATURES must be rejected");
+        assert!(
+            err.to_string().contains("more than"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn decrypt_to_memory_truncates_on_error_and_preserves_nested_key_locked() {
+        let (_dir, store) = scratch_store();
+        let mut req = KeyGenRequest::new("Alice <alice@example.org>");
+        req.password = Some(Zeroizing::new("secret-pass".into()));
+        let alice = generate(&req).unwrap().cert;
+        store.insert_secret(&alice).unwrap();
+
+        // Build a genuine nested OpenPGP encryption container (no LiteralData
+        // wrapper between outer and inner SEIPD): outer container opens with
+        // `"outer-pass"` inside `with_policy`, then Sequoia recurses into the
+        // inner PKESK+SEIPD during `std::io::copy` and hits `Error::KeyLocked`.
+        let mut inner = Vec::new();
+        {
+            let policy = policy();
+            let valid = alice.with_policy(&policy, None).unwrap();
+            let recipient = valid
+                .keys()
+                .alive()
+                .revoked(false)
+                .for_transport_encryption()
+                .next()
+                .unwrap();
+            let msg = Message::new(&mut inner);
+            let msg = Encryptor::for_recipients(msg, [Recipient::from(recipient)])
+                .build()
+                .unwrap();
+            let mut literal = LiteralWriter::new(msg).build().unwrap();
+            literal.write_all(b"inner secret").unwrap();
+            literal.finalize().unwrap();
+        }
+        let mut outer = Vec::new();
+        {
+            let msg = Message::new(&mut outer);
+            let mut enc = Encryptor::with_passwords(msg, [Password::from("outer-pass")])
+                .build()
+                .unwrap();
+            enc.write_all(&inner).unwrap();
+            enc.finalize().unwrap();
+        }
+
+        let mut buf = b"prefix:".to_vec();
+        let err = decrypt_to_memory(&store, &outer, &["outer-pass"], &mut buf)
+            .expect_err("inner key is locked and must fail");
+        assert!(
+            matches!(err, Error::KeyLocked { .. }),
+            "nested KeyLocked must survive io::copy, got {err:?}"
+        );
+        assert_eq!(
+            buf, b"prefix:",
+            "decrypt_to_memory must truncate back to initial_len on error"
         );
     }
 }

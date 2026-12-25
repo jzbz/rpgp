@@ -997,6 +997,10 @@ mod tests {
         let ui = AppWindow::new().expect("the window builds on the testing backend");
         ui.show().expect("the testing backend shows a window");
         let attached = attach(&ui);
+        assert!(
+            CLIPBOARD.with(|slot| matches!(*slot.borrow(), Clipboard::Arboard(None))),
+            "attach must arm the clipboard before dropping the guard"
+        );
 
         drop(attached);
 

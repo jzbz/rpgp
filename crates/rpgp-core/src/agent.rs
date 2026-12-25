@@ -99,14 +99,18 @@ pub struct AgentKey {
     /// GnuPG's identifier for the key. Not an OpenPGP fingerprint: it is a
     /// hash of the public key parameters, and is how the agent is addressed.
     pub keygrip: String,
-    /// Serial number of the smartcard holding the key, when it is on one.
-    /// `None` means the key material is a file in the agent's store.
+    /// Serial number of the smartcard holding the key, when it is on one and
+    /// the agent reported it. `None` when the key is in the agent's own store
+    /// or when a smartcard key reported no serial number.
     pub card_serial: Option<String>,
+    /// True when the agent reports this key as smartcard-backed (`KeyType::Smartcard`)
+    /// or attached to a card serial number.
+    pub on_card: bool,
 }
 
 impl AgentKey {
     pub fn is_on_card(&self) -> bool {
-        self.card_serial.is_some()
+        self.on_card || self.card_serial.is_some()
     }
 }
 
@@ -161,7 +165,7 @@ fn runtime() -> Result<&'static Runtime> {
     RUNTIME
         .get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
+                .worker_threads(2)
                 .enable_all()
                 .build()
                 .map_err(|e| e.to_string())
@@ -351,20 +355,61 @@ pub fn available() -> bool {
     connect().is_ok()
 }
 
-/// Every key the agent holds.
+/// Every usable key the agent holds, sharing a single [`ENUMERATION_TIMEOUT`]
+/// budget across connecting and listing, and dropping the cached socket if
+/// listing fails or times out.
 pub fn keys() -> Result<Vec<AgentKey>> {
-    let mut agent = connect()?;
+    #[cfg(test)]
+    CONNECTS.with(|count| count.set(count.get() + 1));
+
+    let home = HOME.read().unwrap_or_else(PoisonError::into_inner).clone();
+    let dir = match &home {
+        AgentHome::User => None,
+        AgentHome::At(dir) => Some(dir.clone()),
+        AgentHome::Nowhere => {
+            return Err(Error::invalid(
+                "no gpg-agent to talk to: this process was told to ask none",
+            ));
+        }
+    };
     runtime()?.block_on(async {
-        let listing = tokio::time::timeout(ENUMERATION_TIMEOUT, agent.list_keys())
-            .await
-            .map_err(|_| Error::invalid("gpg-agent did not list its keys in time"))?
-            .map_err(|e| Error::invalid(format!("the agent would not list its keys: {e}")))?;
+        let deadline = tokio::time::Instant::now() + ENUMERATION_TIMEOUT;
+        let (mut agent, _) = match tokio::time::timeout_at(deadline, reach(&home, dir)).await {
+            Ok(Ok(reached)) => reached,
+            Ok(Err(e)) => {
+                forget(&home);
+                return Err(Error::invalid(format!("no gpg-agent to talk to: {e}")));
+            }
+            Err(_) => {
+                forget(&home);
+                return Err(Error::invalid("gpg-agent did not answer in time"));
+            }
+        };
+        let listing = match tokio::time::timeout_at(deadline, agent.list_keys()).await {
+            Ok(Ok(listing)) => listing,
+            Ok(Err(e)) => {
+                forget(&home);
+                return Err(Error::invalid(format!(
+                    "the agent would not list its keys: {e}"
+                )));
+            }
+            Err(_) => {
+                forget(&home);
+                return Err(Error::invalid("gpg-agent did not list its keys in time"));
+            }
+        };
 
         Ok(listing
             .iter()
+            .filter(|info| {
+                info.keytype() != sequoia_gpg_agent::keyinfo::KeyType::Missing
+                    && !info.key_disabled()
+            })
             .map(|info| AgentKey {
                 keygrip: info.keygrip().to_string(),
                 card_serial: info.serialno().map(str::to_owned),
+                on_card: info.keytype() == sequoia_gpg_agent::keyinfo::KeyType::Smartcard
+                    || info.serialno().is_some(),
             })
             .collect())
     })
@@ -456,33 +501,36 @@ fn password_prompt(
 fn sanitize_prompt_user_id(raw: &str, max_escaped_bytes: usize) -> String {
     use std::fmt::Write as _;
 
-    let mut sanitized = String::with_capacity(raw.len());
-    for c in raw.chars() {
-        if is_prompt_hidden(c) {
-            let _ = write!(sanitized, "[U+{:04X}]", c as u32);
-        } else {
-            sanitized.push(c);
-        }
-    }
-
-    if assuan_escaped_len(&sanitized) <= max_escaped_bytes {
-        return sanitized;
-    }
-
     const ELLIPSIS: &str = "...";
     let target = max_escaped_bytes.saturating_sub(ELLIPSIS.len());
-    let mut out = String::new();
+
+    // Stream-escape directly against `max_escaped_bytes` so an attacker-crafted
+    // multi-megabyte user ID never allocates an unbounded intermediate string.
+    let mut out = String::with_capacity(raw.len().min(max_escaped_bytes));
     let mut escaped = 0usize;
-    for c in sanitized.chars() {
-        let step = assuan_escaped_char_len(c);
-        if escaped + step > target {
-            break;
+    let mut truncate_at = 0usize;
+    let mut token = String::with_capacity(10);
+
+    for c in raw.chars() {
+        token.clear();
+        if is_prompt_hidden(c) {
+            let _ = write!(token, "[U+{:04X}]", c as u32);
+        } else {
+            token.push(c);
         }
-        out.push(c);
+        let step = assuan_escaped_len(&token);
+        if escaped + step > max_escaped_bytes {
+            out.truncate(truncate_at);
+            if max_escaped_bytes >= ELLIPSIS.len() {
+                out.push_str(ELLIPSIS);
+            }
+            return out;
+        }
+        out.push_str(&token);
         escaped += step;
-    }
-    if max_escaped_bytes >= ELLIPSIS.len() {
-        out.push_str(ELLIPSIS);
+        if escaped <= target {
+            truncate_at = out.len();
+        }
     }
     out
 }
@@ -592,12 +640,21 @@ fn holds(cert: &Cert, held: &[AgentKey]) -> AgentHolds {
     let Ok(valid) = cert.with_policy(&policy, None) else {
         return AgentHolds::default();
     };
+    let revoked = crate::revoke::refuse_if_revoked(cert).is_err();
     let held_of = |keys: Vec<&Key<PublicParts, UnspecifiedRole>>| {
         choose(keys, held).map(|(_, entry)| entry.clone())
     };
     AgentHolds {
-        sign: held_of(usable_keys(&valid, Purpose::Sign)),
-        certify: held_of(usable_keys(&valid, Purpose::Certify)),
+        sign: if revoked {
+            None
+        } else {
+            held_of(usable_keys(&valid, Purpose::Sign))
+        },
+        certify: if revoked {
+            None
+        } else {
+            held_of(usable_keys(&valid, Purpose::Certify))
+        },
         decrypt: held_of(decryption_keys(&valid).collect()),
         withdraw: held_of(usable_keys(&valid, Purpose::WithdrawCertification)),
     }
@@ -744,14 +801,17 @@ fn choose<'k, 'h>(
     keys: impl IntoIterator<Item = &'k Key<PublicParts, UnspecifiedRole>>,
     held: &'h [AgentKey],
 ) -> Option<(&'k Key<PublicParts, UnspecifiedRole>, &'h AgentKey)> {
-    let mut candidates: Vec<_> = keys
-        .into_iter()
-        .filter_map(|key| Some((key, held_as(key, held)?)))
-        .collect();
-
-    // Card first.
-    candidates.sort_by_key(|(_, entry)| std::cmp::Reverse(entry.is_on_card()));
-    candidates.into_iter().next()
+    let mut fallback = None;
+    for key in keys {
+        let Some(entry) = held_as(key, held) else {
+            continue;
+        };
+        if entry.is_on_card() {
+            return Some((key, entry));
+        }
+        fallback.get_or_insert((key, entry));
+    }
+    fallback
 }
 
 /// The entry of `held` for `key`, matched by keygrip, which is what the agent
@@ -996,19 +1056,36 @@ fn could_open(key: &Key<PublicParts, UnspecifiedRole>, pkesk: &PKESK) -> bool {
 ///
 /// One answer is put another way, the one in [`NO_TERMINAL`], because the
 /// agent's words for it point nowhere near what is wrong.
-pub(crate) fn refusal(error: &anyhow::Error) -> Option<String> {
+/// An error returned by `gpg-agent`, paired with whether it is definitively
+/// final even for hidden-recipient RSA card attempts.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct AgentRefusal {
+    pub(crate) reason: String,
+    /// True when the error cannot be a wrong hidden RSA packet (e.g. transport
+    /// failure, missing smartcard, protocol error, or terminal-only pinentry).
+    pub(crate) always_final: bool,
+}
+
+pub(crate) fn refusal(error: &anyhow::Error) -> Option<AgentRefusal> {
     use sequoia_gpg_agent::assuan;
 
     Some(match error.downcast_ref::<sequoia_gpg_agent::Error>()? {
         sequoia_gpg_agent::Error::Assuan(assuan::Error::OperationFailed(message))
             if message == NO_TERMINAL =>
         {
-            NO_TERMINAL_REASON.to_owned()
+            AgentRefusal {
+                reason: NO_TERMINAL_REASON.to_owned(),
+                always_final: true,
+            }
         }
-        sequoia_gpg_agent::Error::Assuan(assuan::Error::OperationFailed(message)) => {
-            message.clone()
-        }
-        other => other.to_string(),
+        sequoia_gpg_agent::Error::Assuan(assuan::Error::OperationFailed(message)) => AgentRefusal {
+            reason: message.clone(),
+            always_final: false,
+        },
+        other => AgentRefusal {
+            reason: other.to_string(),
+            always_final: true,
+        },
     })
 }
 
@@ -1076,9 +1153,9 @@ impl sequoia_openpgp::crypto::Signer for AgentSigner {
 /// there is one, and otherwise `error` as it was.
 fn refused(name: &str, error: anyhow::Error) -> anyhow::Error {
     match refusal(&error) {
-        Some(reason) => Error::AgentRefused {
+        Some(refusal) => Error::AgentRefused {
             name: name.to_owned(),
-            reason,
+            reason: refusal.reason,
         }
         .into(),
         None => error,
@@ -1132,6 +1209,7 @@ mod tests {
             .map(|key| AgentKey {
                 keygrip: Keygrip::of(key.mpis()).unwrap().to_string(),
                 card_serial: card.map(str::to_owned),
+                on_card: card.is_some(),
             })
             .collect()
     }
@@ -1672,6 +1750,30 @@ mod tests {
             found.certify.is_some() && found.withdraw.is_some(),
             "a live primary answers both: {found:?}"
         );
+
+        // A revoked certificate must not be advertised as sign- or
+        // certify-capable by `holds`, while keeping decrypt and withdraw.
+        let mut req = crate::keygen::KeyGenRequest::new("Revoked <revoked@example.org>");
+        req.standard = crate::keygen::Standard::Rfc4880;
+        let generated_key = crate::keygen::generate(&req).unwrap();
+        let revoked = generated_key
+            .cert
+            .insert_packets(generated_key.revocation)
+            .unwrap()
+            .0;
+        let all_keys: Vec<_> = revoked
+            .keys()
+            .map(|ka| ka.key().clone().role_into_unspecified())
+            .collect();
+        let found = holds(&revoked, &listing(&all_keys, Some("D2760001240100000006")));
+        assert!(
+            found.sign.is_none() && found.certify.is_none(),
+            "revoked certificate must not offer sign/certify: {found:?}"
+        );
+        assert!(
+            found.decrypt.is_some() && found.withdraw.is_some(),
+            "revoked certificate must still allow decrypt and certification withdrawal: {found:?}"
+        );
     }
 
     /// Signs with whatever `RPGP_TEST_CERT` points at, through the developer's
@@ -1891,7 +1993,9 @@ mod tests {
     #[test]
     fn a_pinentry_that_needs_a_terminal_is_named_for_what_it_is() {
         assert_eq!(
-            refusal(&agent_error("Inappropriate ioctl for device <Pinentry>")).as_deref(),
+            refusal(&agent_error("Inappropriate ioctl for device <Pinentry>"))
+                .map(|r| r.reason)
+                .as_deref(),
             Some(NO_TERMINAL_REASON)
         );
         for words in [
@@ -1902,7 +2006,10 @@ mod tests {
             // libgpg-error's name for the source, which German keeps.
             "Unpassender IOCTL (I/O-Control) für das Gerät <Pinentry>",
         ] {
-            assert_eq!(refusal(&agent_error(words)).as_deref(), Some(words));
+            assert_eq!(
+                refusal(&agent_error(words)).map(|r| r.reason).as_deref(),
+                Some(words)
+            );
         }
         assert_eq!(refusal(&anyhow::anyhow!("not from the agent")), None);
     }
@@ -2037,5 +2144,30 @@ mod tests {
                 "key ID must remain intact after truncation: {prompt}"
             );
         }
+    }
+
+    #[test]
+    fn refusal_marks_transport_and_no_terminal_errors_always_final() {
+        use sequoia_gpg_agent::assuan;
+
+        let op_failed = anyhow::Error::from(sequoia_gpg_agent::Error::Assuan(
+            assuan::Error::OperationFailed("Operation cancelled <Pinentry>".into()),
+        ));
+        let parsed = refusal(&op_failed).unwrap();
+        assert!(!parsed.always_final);
+
+        let no_tty = anyhow::Error::from(sequoia_gpg_agent::Error::Assuan(
+            assuan::Error::OperationFailed(NO_TERMINAL.into()),
+        ));
+        let parsed = refusal(&no_tty).unwrap();
+        assert!(parsed.always_final);
+        assert_eq!(parsed.reason, NO_TERMINAL_REASON);
+
+        let io_err = anyhow::Error::from(sequoia_gpg_agent::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "broken pipe",
+        )));
+        let parsed = refusal(&io_err).unwrap();
+        assert!(parsed.always_final);
     }
 }

@@ -237,11 +237,10 @@ export component AppWindow inherits Window {
     // Reuses the Sign / Encrypt recipient and signer models rather than
     // duplicating them; both are built from the same store contents.
     in-out property <bool> notepad-open: false;
-    /// The whole of a run's output, which is what Copy copies. Not shown:
-    /// see np-output-shown.
-    in property <string> np-output: "";
-    /// As much of np-output as the output box is given to lay out, which is
-    /// all of it unless it is long; `show_np_output` in lib.rs says why.
+    /// As much of the notepad's output as the output box is given to lay out,
+    /// which is all of it unless it is long; `show_np_output` in lib.rs says
+    /// why. The full output stays in Rust (`State::np_output`, zeroized on
+    /// clear/close) rather than being copied into a Slint string property.
     in property <string> np-output-shown: "";
     /// Said under the output box when it shows only the start.
     in property <string> np-output-note: "";
@@ -261,6 +260,7 @@ export component AppWindow inherits Window {
     // `detail`, which can move while the dialog is up.
     in property <string> lifecycle-key-name: "";
     in property <string> lifecycle-key-id: "";
+    in property <string> lifecycle-keyserver: "keys.openpgp.org";
     // --- Network lookup ---------------------------------------------------
     in-out property <bool> lookup-open: false;
     in property <[LookupRow]> lookup-results;
@@ -788,7 +788,9 @@ export component AppWindow inherits Window {
                                 }
 
                                 Text {
-                                    text: "Applies to checking signatures and nothing else. This certificate can still never be verified through the web of trust, act as a trust root, or vouch for anyone else — and rPGP will not encrypt to it.";
+                                    text: root.detail.sha1-blocked
+                                        ? "Applies to checking signatures and nothing else. Because its own self-signatures use SHA-1, this certificate cannot be verified through the web of trust, act as a trust root, vouch for anyone else, or be encrypted to."
+                                        : "Applies to checking SHA-1 signatures and nothing else. Accepting SHA-1 never lets SHA-1 signatures establish trust, certify other keys, or enable encryption.";
                                     color: Theme.text-dim;
                                     font-size: Theme.t-sm;
                                     wrap: word-wrap;
@@ -1189,6 +1191,7 @@ export component AppWindow inherits Window {
         target: root.lifecycle-target;
         key-name: root.lifecycle-key-name;
         key-id: root.lifecycle-key-id;
+        keyserver: root.lifecycle-keyserver;
         dismissed => { root.lifecycle-open = false; }
         run(mode, expiry, value, password, reason) => {
             root.lifecycle-run(mode, expiry, value, password, reason);

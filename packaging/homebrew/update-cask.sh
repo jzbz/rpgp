@@ -25,7 +25,10 @@ SIGNER=252B901C88853CF9F9392559249738C8641C3359
 
 TAG="${1:-}"
 [ -n "$TAG" ] || { echo "usage: $0 <tag>   e.g. $0 v0.1.2" >&2; exit 1; }
-case "$TAG" in v*) ;; *) echo "error: tag should start with v, got '$TAG'" >&2; exit 1 ;; esac
+if ! printf '%s\n' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+    echo "error: tag must look like v1.2.3 (optional -prerelease), got '$TAG'" >&2
+    exit 1
+fi
 VERSION="${TAG#v}"
 
 BASE="https://github.com/jzbz/rpgp/releases/download/$TAG"
@@ -110,7 +113,7 @@ echo "  sha256 $SUM" >&2
 # line, or no cask: the zip's name carries the tag, so a signed SHA256SUMS lifted
 # from another release has no line for it, and reading a missing line as nothing
 # to compare would let that swap through.
-WANT=$(awk -v n="$NAME" '$2 == n || $2 == "*" n { c++; h = $1 }
+WANT=$(NAME="$NAME" awk 'BEGIN { n = ENVIRON["NAME"] } $2 == n || $2 == "*" n { c++; h = $1 }
     END { if (c == 1) print h }' "$DIR/SHA256SUMS")
 if [ -z "$WANT" ]; then
     echo "error: the signed SHA256SUMS does not list $NAME exactly once" >&2

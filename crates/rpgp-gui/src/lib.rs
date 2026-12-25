@@ -303,6 +303,15 @@ struct State {
     /// [`display::text`], so what is revoked is taken from here rather than
     /// read back from the dialog.
     lifecycle_target: String,
+    /// Full output of the last notepad run, kept here (and zeroized on
+    /// clear/close/drop) rather than copied into a Slint `SharedString`
+    /// property, while `np-output-shown` holds only the truncated preview.
+    np_output: Zeroizing<String>,
+    /// Coalescing state for [`survey_agent_and_secrets`]: at most one survey
+    /// worker thread runs at a time, and any newer reload replaces
+    /// `pending_survey` rather than spawning overlapping threads.
+    survey_in_flight: bool,
+    pending_survey: Option<(Arc<Store>, Vec<rpgp_core::store::CertRef>, u64)>,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -865,6 +874,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         delete_target: None,
         lifecycle_fingerprint: None,
         lifecycle_target: String::new(),
+        np_output: Zeroizing::new(String::new()),
+        survey_in_flight: false,
+        pending_survey: None,
     }));
 
     ui.set_version(env!("CARGO_PKG_VERSION").into());
@@ -1276,28 +1288,29 @@ fn import_into(
     // A revocation certificate is a bare signature, not a certificate, so
     // CertParser rejects it. Same button, because a user handed a .rev file
     // expects Import to take it.
-    match store.import_file(path) {
-        Ok(certs) => {
+    match store.import_file_summary(path) {
+        Ok(summary) => {
             // Secret keys are called out rather than folded into the count:
             // one arriving is the difference between adding someone's
             // certificate and taking custody of their key, and an imported
             // key is deliberately not a trust root.
-            let secrets = certs.iter().filter(|c| c.is_tsk()).count();
-            let mut message = if secrets == 0 {
-                format!("Imported {} certificate(s)", certs.len())
+            let mut message = if summary.secret_count == 0 {
+                format!("Imported {} certificate(s)", summary.stored)
             } else {
                 format!(
-                    "Imported {} certificate(s), {secrets} with a secret key. A \
+                    "Imported {} certificate(s), {} with a secret key. A \
                      secret key that arrives in a file is not made a trust root; \
                      tick Trust root in its details pane if you meant to trust it.",
-                    certs.len()
+                    summary.stored, summary.secret_count
                 )
             };
             // A designated revoker's revocation arrives with the certificate
             // it revokes, as GnuPG writes it, and is stored with it but not
             // applied. Said here, because nothing else would say it: the list
             // goes on showing the key as valid.
-            if let Some(note) = revoke::designated_revocations_note(&certs) {
+            if let Some(note) =
+                revoke::format_designated_revocations_note(&summary.designated_revocations)
+            {
                 append_sentence(&mut message, &note);
             }
             Ok(Imported::Done(AfterReload {
@@ -1315,9 +1328,21 @@ fn import_into(
         Err(import_error) => {
             // A file holding no revocation of a key is neither a keyring nor
             // a revocation certificate, and the import's error says what it
-            // lacks.
-            let Ok(mut file) = revoke::read_revocation_file(store, path) else {
-                return Err(import_error);
+            // lacks — except when `read_revocation_file` explicitly rejected a
+            // revocation file for exceeding its size/signature cap or carrying
+            // compressed data, which is more specific than "no certificates".
+            let mut file = match revoke::read_revocation_file(store, path) {
+                Ok(file) => file,
+                Err(rev_err) => {
+                    let msg = rev_err.to_string();
+                    if msg.contains("too large to be a revocation")
+                        || msg.contains("too many revocation signatures")
+                        || msg.contains("contains compressed data")
+                    {
+                        return Err(rev_err);
+                    }
+                    return Err(import_error);
+                }
             };
             // One that revokes nothing here is told why. That used to be the
             // import's complaint that the file held no readable certificate,
@@ -2572,14 +2597,18 @@ fn wire_certify(ui: &AppWindow, state: &Shared) {
             let Some(ui) = ui_weak.upgrade() else {
                 return;
             };
-            let mut guard = lock(&state);
-
-            let Some(target) = usize::try_from(ui.get_current_row())
-                .ok()
-                .and_then(|r| guard.shown_at(r))
-                .cloned()
-            else {
-                return;
+            // Snapshot `store` and `target` under the lock, then release the
+            // mutex before performing disk/cert-d I/O.
+            let (store, target) = {
+                let guard = lock(&state);
+                let Some(target) = usize::try_from(ui.get_current_row())
+                    .ok()
+                    .and_then(|r| guard.shown_at(r))
+                    .cloned()
+                else {
+                    return;
+                };
+                (guard.store.clone(), target)
             };
 
             // Every user ID starts ticked: certifying a person usually means
@@ -2588,9 +2617,8 @@ fn wire_certify(ui: &AppWindow, state: &Shared) {
             // exception is one the holder has revoked — a name they have
             // disowned, which core refuses to sign anyway, so offering it
             // pre-ticked only sets up an error at the end of the dialog.
-            let revoked: std::collections::HashSet<String> = guard
-                .store
-                .lookup(&target.fingerprint)
+            let revoked: std::collections::HashSet<String> = store
+                .lookup_ref(&target.fingerprint)
                 .map(|cert| {
                     rpgp_core::cert::user_ids(&cert)
                         .into_iter()
@@ -2605,6 +2633,7 @@ fn wire_certify(ui: &AppWindow, state: &Shared) {
                 .map(|uid| (uid.clone(), !revoked.contains(uid)))
                 .collect();
 
+            let mut guard = lock(&state);
             // The keys the Certify button was offered for, less the one being
             // certified, which core refuses as a certificate vouching for
             // itself: a key the agent alone holds is the user's own, and yet
@@ -2816,10 +2845,7 @@ fn wire_certify(ui: &AppWindow, state: &Shared) {
 }
 
 fn run_toggle_trust_root(store: &Store, fingerprint: &str) -> rpgp_core::Result<()> {
-    store.trust_roots().and_then(|roots| {
-        let was_root = roots.contains(&fingerprint.to_uppercase());
-        store.set_trust_root(fingerprint, !was_root)
-    })
+    store.toggle_trust_root(fingerprint).map(|_| ())
 }
 
 fn finish_toggle_trust_root(
@@ -2849,12 +2875,7 @@ fn finish_toggle_trust_root(
 }
 
 fn run_toggle_sha1_accepted(store: &Store, fingerprint: &str) -> rpgp_core::Result<bool> {
-    store.sha1_accepted().and_then(|list| {
-        let accepted = !list.contains(&fingerprint.to_uppercase());
-        store
-            .set_sha1_accepted(fingerprint, accepted)
-            .map(|()| accepted)
-    })
+    store.toggle_sha1_accepted(fingerprint)
 }
 
 fn finish_toggle_sha1_accepted(
@@ -3064,10 +3085,37 @@ fn agent_certifiers(all: &[CertSummary]) -> BTreeSet<String> {
 }
 
 /// Read the certifications [`ask_for_certifications`] asked for on a worker,
-/// and land them.
+/// and land them. Clears `certifications_pending` even if the worker panics.
 fn read_certifications_for(ui: &AppWindow, state: &Shared, asked: AskedCertifications) {
+    struct CertificationsPanicGuard {
+        ui_weak: slint::Weak<AppWindow>,
+        state: Shared,
+        generation: u64,
+    }
+    impl Drop for CertificationsPanicGuard {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                return;
+            }
+            let (ui_weak, state, generation) =
+                (self.ui_weak.clone(), self.state.clone(), self.generation);
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = ui_weak.upgrade()
+                    && lock(&state).certifications_generation == generation
+                {
+                    ui.set_certifications_pending(false);
+                }
+            });
+        }
+    }
+
     let (ui_weak, state) = (ui.as_weak(), state.clone());
     std::thread::spawn(move || {
+        let _panic_guard = CertificationsPanicGuard {
+            ui_weak: ui_weak.clone(),
+            state: state.clone(),
+            generation: asked.generation,
+        };
         let certifications = read_certifications(&asked);
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = ui_weak.upgrade() {
@@ -3430,6 +3478,7 @@ fn wire_lifecycle(ui: &AppWindow, state: &Shared) {
         }
         ui.set_lifecycle_key_name(detail.primary_user_id);
         ui.set_lifecycle_key_id(detail.key_id);
+        ui.set_lifecycle_keyserver(rpgp_core::keyserver::display_keyserver().into());
         ui.set_lifecycle_mode(mode);
         ui.set_lifecycle_target(display::text(&target).into());
         ui.set_lifecycle_open(true);
@@ -3547,9 +3596,12 @@ fn wire_lifecycle(ui: &AppWindow, state: &Shared) {
                                 },
                             );
                         }
-                        // A change is two writes, the secret key's and then the
-                        // public certificate's, and a failure can come after
-                        // the first. The dialog stays open for another try.
+                        // A local change is two writes (secret key and public
+                        // certificate) so a failure can come after the first
+                        // and warrants a reload. Mode 3 (Publish) never writes
+                        // to the local store, so a failed upload only reports
+                        // its error without triggering a full store reload.
+                        Err(message) if mode == 3 => report_in_dialog(&ui, message),
                         Err(message) => report_in_dialog_and_reload(&ui, &state, message),
                     }
                 });
@@ -3729,12 +3781,11 @@ fn wire_notepad(ui: &AppWindow, state: &Shared) {
             let Some(ui) = ui_weak.upgrade() else {
                 return;
             };
-            let mut guard = lock(&state);
             let fingerprint = ui.get_detail().fingerprint.to_string();
-            let Ok(cert) = guard.store.lookup_ref(&fingerprint) else {
+            let store = lock(&state).store.clone();
+            let Ok(cert) = store.lookup_ref(&fingerprint) else {
                 return;
             };
-            guard.selection_generation += 1;
 
             let user_ids: Vec<UserIdDetailRow> = rpgp_core::cert::user_ids(&cert)
                 .iter()
@@ -3759,9 +3810,9 @@ fn wire_notepad(ui: &AppWindow, state: &Shared) {
                 })
                 .collect();
 
+            lock(&state).selection_generation += 1;
             ui.set_detail_user_ids(ModelRc::new(VecModel::from(user_ids)));
             ui.set_detail_subkeys(ModelRc::new(VecModel::from(subkeys)));
-            drop(guard);
             ui.set_details_open(true);
         }
     });
@@ -3775,23 +3826,23 @@ fn wire_notepad(ui: &AppWindow, state: &Shared) {
             // Shares the Sign / Encrypt models, so opening the notepad has to
             // fill them the same way.
             load_signing_targets(&ui, &state);
-            clear_notepad(&ui);
+            clear_notepad(&ui, &state);
             ui.set_notepad_open(true);
         }
     });
 
     // Every way of closing the notepad comes here: Close, Escape and a click
-    // on the scrim. What it showed lives in the window's properties rather
-    // than the dialog's, so closing the dialog alone left the last decrypted
-    // message referenced from the window, in full, for as long as rPGP ran or
+    // on the scrim. What it showed lives in the window's properties and
+    // `State::np_output` rather than the dialog's, so closing the dialog alone
+    // left the last decrypted message in memory for as long as rPGP ran or
     // until the notepad was opened again.
     ui.on_close_notepad({
-        let ui_weak = ui.as_weak();
+        let (ui_weak, state) = (ui.as_weak(), state.clone());
         move || {
             let Some(ui) = ui_weak.upgrade() else {
                 return;
             };
-            clear_notepad(&ui);
+            clear_notepad(&ui, &state);
             ui.set_notepad_open(false);
         }
     });
@@ -3829,13 +3880,13 @@ fn wire_notepad(ui: &AppWindow, state: &Shared) {
     });
 
     ui.on_np_copy({
-        let ui_weak = ui.as_weak();
+        let (ui_weak, state) = (ui.as_weak(), state.clone());
         move || {
             let Some(ui) = ui_weak.upgrade() else {
                 return;
             };
             // Marked private whatever it holds: see clipboard::Content.
-            let text = ui.get_np_output().to_string();
+            let text = lock(&state).np_output.as_str().to_owned();
             match clipboard::copy(&ui, text, clipboard::Content::Private) {
                 Ok(copied) => {
                     ui.set_np_copied(true);
@@ -3884,7 +3935,16 @@ fn wire_notepad(ui: &AppWindow, state: &Shared) {
                 Zeroizing::new(secret.to_string()),
             );
             std::thread::spawn(move || {
+                struct NotepadPanicGuard(Shared);
+                impl Drop for NotepadPanicGuard {
+                    fn drop(&mut self) {
+                        if std::thread::panicking() {
+                            lock(&self.0).np_output = Zeroizing::new(String::new());
+                        }
+                    }
+                }
                 let _busy = BusyGuard(ui_weak.clone(), report_in_notepad);
+                let _np_wipe = NotepadPanicGuard(state.clone());
                 let outcome = run_notepad(&state, action, &text, signer_index, &password, &secret);
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(ui) = ui_weak.upgrade() else {
@@ -3897,10 +3957,11 @@ fn wire_notepad(ui: &AppWindow, state: &Shared) {
     });
 }
 
-/// Empty what the notepad shows, which lives in the window's properties, not
-/// the dialog's, and so outlives the dialog unless it is emptied.
-fn clear_notepad(ui: &AppWindow) {
-    show_np_output(ui, String::new());
+/// Empty what the notepad shows, which lives in the window's properties and
+/// `State::np_output`, not the dialog's, and so outlives the dialog unless it
+/// is emptied.
+fn clear_notepad(ui: &AppWindow, state: &Shared) {
+    show_np_output(ui, state, String::new());
     ui.set_np_result(SharedString::new());
     ui.set_np_tone(0);
     ui.set_np_signatures(ModelRc::new(VecModel::from(Vec::<SignatureRow>::new())));
@@ -3933,12 +3994,15 @@ fn finish_notepad(ui: &AppWindow, state: &Shared, outcome: NpOutcome) {
         Ok((output, summary, tone, signatures)) => {
             let rows = signature_rows(&lock(state).all, &signatures);
             ui.set_np_signatures(ModelRc::new(VecModel::from(rows)));
-            show_np_output(ui, output);
+            show_np_output(ui, state, output);
             ui.set_np_result(summary.clone().into());
             ui.set_np_tone(tone);
             ui.set_status(summary.into());
         }
-        Err(message) => report_in_notepad(ui, message),
+        Err(message) => {
+            lock(state).np_output = Zeroizing::new(String::new());
+            report_in_notepad(ui, message);
+        }
     }
 }
 
@@ -4017,7 +4081,7 @@ const NP_SHOWN_LINES: usize = 500;
 /// note says so. Cutting what is shown instead of refusing a long output
 /// keeps an ordinary long message readable where it fits and copyable where
 /// it does not.
-fn show_np_output(ui: &AppWindow, output: String) {
+fn show_np_output(ui: &AppWindow, state: &Shared, output: String) {
     let shown = np_shown(&output, ui.window().scale_factor());
     ui.set_np_output_note(
         if shown.len() < output.len() {
@@ -4028,7 +4092,7 @@ fn show_np_output(ui: &AppWindow, output: String) {
         .into(),
     );
     ui.set_np_output_shown(shown.into());
-    ui.set_np_output(output.into());
+    lock(state).np_output = Zeroizing::new(output);
 }
 
 /// The start of `output` that the notepad's output box shows in a window at
@@ -4089,7 +4153,8 @@ fn report_in_notepad(ui: &AppWindow, message: String) {
         // Alice" row and her plaintext on screen under a red banner
         // describing a different message.
         ui.set_np_signatures(ModelRc::new(VecModel::from(Vec::<SignatureRow>::new())));
-        show_np_output(ui, String::new());
+        ui.set_np_output_shown(SharedString::new());
+        ui.set_np_output_note(SharedString::new());
         ui.set_np_result(message.as_str().into());
         ui.set_np_tone(3);
     }
@@ -4098,23 +4163,9 @@ fn report_in_notepad(ui: &AppWindow, message: String) {
 
 /// Whether `text` is a cleartext-signed OpenPGP message rather than an armored
 /// `PGP MESSAGE` whose comments or surrounding text happen to mention the
-/// cleartext header.
-///
-/// Inside a real cleartext-signed message, any body line starting with `-` is
-/// dash-escaped (`- -----BEGIN ...`), so an unescaped `-----BEGIN PGP MESSAGE-----`
-/// line never appears in one.
+/// cleartext header. Delegates to [`rpgp_core::ops::is_cleartext_signed`].
 fn is_cleartext_signed_message(text: &str) -> bool {
-    fn trim_trailing(line: &str) -> &str {
-        line.trim_end_matches([' ', '\t', '\r'])
-    }
-    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
-    text.lines()
-        .map(trim_trailing)
-        .find(|line| line.starts_with("-----BEGIN PGP ") && line.ends_with("-----"))
-        .is_some_and(|line| line == "-----BEGIN PGP SIGNED MESSAGE-----")
-        && !text
-            .lines()
-            .any(|line| trim_trailing(line) == "-----BEGIN PGP MESSAGE-----")
+    rpgp_core::ops::is_cleartext_signed(text.as_bytes())
 }
 
 /// The blocking half of the notepad.
@@ -4466,36 +4517,22 @@ fn run_delete(state: &Shared, fingerprint: &str, confirmed_secret: bool) -> Resu
         guard.store.clone()
     };
 
-    // Claiming at the end that a secret key went takes both halves: one there
-    // to take, and a delete that was allowed to take it. The two can disagree
-    // now that `secret_too` no longer comes from this read — an unwarned
-    // secret key that vanishes before the guard looks lets the delete through,
-    // and unlinking an absent file succeeds, but nothing secret was removed
-    // and the status must not say one was.
-    let had_secret = confirmed_secret && store.has_secret(fingerprint);
+    // `delete_reporting_secret` checks whether a secret file existed under
+    // `StoreLock` right before deletion so the status message never races a
+    // concurrent secret arrival or removal.
+    let had_secret = store
+        .delete_reporting_secret(fingerprint, confirmed_secret)
+        .map_err(|e| {
+            if !confirmed_secret && store.has_secret(fingerprint) {
+                "Cancel, then open Delete again: nothing was deleted, because this \
+                 certificate has a secret key the dialog did not warn about."
+                    .to_string()
+            } else {
+                format!("Could not delete the certificate: {e}")
+            }
+        })?;
 
-    // The guard refuses because a secret key is there that the dialog did not
-    // warn about, and its wording — that deleting it needs to be confirmed —
-    // describes a confirmation the user was never offered. So say what is true
-    // of the store. The target is the one the dialog named when it opened, so
-    // this is a secret key written since then by some other writer, and which
-    // one is not something this can know. What to do comes first, and it names
-    // the buttons it is shown beside, in the dialog a failed delete leaves
-    // open: dismissing that is what makes reopening re-read the store and put
-    // the warning back. The state is read here rather than before the call so that
-    // a failure past the guard, with the certificate's trust-root and SHA-1
-    // entries already removed, is not reported as having deleted nothing.
-    store.delete(fingerprint, confirmed_secret).map_err(|e| {
-        if !confirmed_secret && store.has_secret(fingerprint) {
-            "Cancel, then open Delete again: nothing was deleted, because this \
-             certificate has a secret key the dialog did not warn about."
-                .to_string()
-        } else {
-            format!("Could not delete the certificate: {e}")
-        }
-    })?;
-
-    Ok(if had_secret {
+    Ok(if confirmed_secret && had_secret {
         "Key and secret key deleted. The revocation certificate was kept.".to_string()
     } else {
         "Certificate deleted.".to_string()
@@ -5336,24 +5373,64 @@ fn survey_agent_and_secrets(
     certs: Vec<rpgp_core::store::CertRef>,
     generation: u64,
 ) {
-    let (ui_weak, state) = (ui.as_weak(), state.clone());
-    std::thread::spawn(move || {
-        let agent_keys = rpgp_core::agent::annotate(&certs);
-        let damaged: Vec<String> = store
-            .damaged_secret_files()
-            .iter()
-            .filter_map(|p| p.file_name())
-            .map(|n| n.to_string_lossy().into_owned())
-            .collect();
-        if agent_keys.is_empty() && damaged.is_empty() {
+    // Coalesce overlapping surveys onto at most one worker thread: if a survey
+    // is already running, replace the queued job with this newer generation so
+    // rapid reloads do not pile up threads or gpg-agent probes.
+    {
+        let mut guard = lock(state);
+        if guard.survey_in_flight {
+            guard.pending_survey = Some((store, certs, generation));
             return;
         }
+        guard.survey_in_flight = true;
+    }
 
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(ui) = ui_weak.upgrade() {
-                land_survey(&ui, &state, generation, &agent_keys, &damaged);
+    struct SurveyGuard(Shared);
+    impl Drop for SurveyGuard {
+        fn drop(&mut self) {
+            let mut guard = lock(&self.0);
+            guard.survey_in_flight = false;
+            guard.pending_survey = None;
+        }
+    }
+
+    let (ui_weak, state) = (ui.as_weak(), state.clone());
+    std::thread::spawn(move || {
+        let _guard = SurveyGuard(state.clone());
+        let mut current = (store, certs, generation);
+        loop {
+            let (store, certs, generation) = current;
+            let agent_keys = rpgp_core::agent::annotate(&certs);
+            let damaged: Vec<String> = store
+                .damaged_secret_files()
+                .iter()
+                .filter_map(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .collect();
+            if !agent_keys.is_empty() || !damaged.is_empty() {
+                let (ui_weak, state) = (ui_weak.clone(), state.clone());
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        land_survey(&ui, &state, generation, &agent_keys, &damaged);
+                    }
+                });
             }
-        });
+
+            let next = {
+                let mut guard = lock(&state);
+                match guard.pending_survey.take() {
+                    Some(job) => Some(job),
+                    None => {
+                        guard.survey_in_flight = false;
+                        None
+                    }
+                }
+            };
+            match next {
+                Some(job) => current = job,
+                None => break,
+            }
+        }
     });
 }
 
@@ -6277,6 +6354,9 @@ mod tests {
             delete_target: None,
             lifecycle_fingerprint: None,
             lifecycle_target: String::new(),
+            np_output: Zeroizing::new(String::new()),
+            survey_in_flight: false,
+            pending_survey: None,
         }))
     }
 
@@ -7666,6 +7746,7 @@ mod tests {
         Some(rpgp_core::agent::AgentKey {
             keygrip: "0".repeat(40),
             card_serial: card.map(str::to_owned),
+            on_card: card.is_some(),
         })
     }
 
@@ -8668,12 +8749,32 @@ mod tests {
         ui.invoke_toggle_sha1_accepted();
         assert!(!accepted(), "SHA-1 was accepted while busy");
 
-        // Both still work once nothing is in flight.
+        // Both still work once nothing is in flight: invoking the callbacks
+        // arms `busy` (proving the busy guard was the only blocker), and the
+        // worker helpers flip both lists on disk.
         ui.set_busy(false);
-        run_toggle_trust_root(&store, &fingerprint).unwrap();
-        assert!(is_root());
-        run_toggle_sha1_accepted(&store, &fingerprint).unwrap();
-        assert!(accepted());
+        ui.invoke_toggle_trust_root();
+        assert!(
+            ui.get_busy(),
+            "toggle_trust_root callback must proceed once not busy"
+        );
+        ui.set_busy(false);
+        ui.invoke_toggle_sha1_accepted();
+        assert!(
+            ui.get_busy(),
+            "toggle_sha1_accepted callback must proceed once not busy"
+        );
+        ui.set_busy(false);
+
+        // Fresh store so the background threads spawned above do not race the
+        // deterministic direct assertions below.
+        let dir2 = tempfile::tempdir().unwrap();
+        let store2 = Store::open(dir2.path().join("certs.d"), dir2.path().join("secrets")).unwrap();
+        store2.insert(&cert).unwrap();
+        run_toggle_trust_root(&store2, &fingerprint).unwrap();
+        assert!(store2.trust_roots().unwrap().contains(&fingerprint));
+        run_toggle_sha1_accepted(&store2, &fingerprint).unwrap();
+        assert!(store2.sha1_accepted().unwrap().contains(&fingerprint));
     }
 
     /// A secret key restored from a backup reaches the details pane as a key
@@ -9035,7 +9136,7 @@ mod tests {
         let store = Store::open(dir.path().join("certs.d"), dir.path().join("secrets")).unwrap();
         let state = state_for(store);
         let ui = window_for(&state);
-        ui.set_np_output("TOP SECRET".into());
+        show_np_output(&ui, &state, "TOP SECRET".into());
 
         // arboard, which can mark a copy on every platform it runs on.
         clipboard::record(true);
@@ -9123,7 +9224,7 @@ mod tests {
             .map(|line| format!("{line:05} ünïcødé €\n"))
             .collect();
         assert!(output.len() > NP_SHOWN_BYTES, "the premise");
-        ui.set_np_output(output.as_str().into());
+        show_np_output(&ui, &state, output.clone());
 
         clipboard::through_slint();
         ui.invoke_np_copy();
@@ -9193,9 +9294,9 @@ mod tests {
                 vec![report("0123", true)],
             ))
         };
-        let shown = |ui: &AppWindow| {
+        let shown = |ui: &AppWindow, state: &Shared| {
             (
-                ui.get_np_output().to_string(),
+                lock(state).np_output.as_str().to_owned(),
                 ui.get_np_output_shown().to_string(),
                 ui.get_np_output_note().to_string(),
                 ui.get_np_result().to_string(),
@@ -9212,7 +9313,7 @@ mod tests {
 
         ui.invoke_open_notepad();
         finish_notepad(&ui, &state, decrypted());
-        let (output, output_shown, note, result, signatures) = shown(&ui);
+        let (output, output_shown, note, result, signatures) = shown(&ui, &state);
         assert_eq!(
             (output.as_str(), result.as_str(), signatures),
             (plaintext.as_str(), "Decrypted. Good signature.", 1)
@@ -9237,7 +9338,7 @@ mod tests {
             "the click should have closed the notepad"
         );
         assert_eq!(
-            shown(&ui),
+            shown(&ui, &state),
             empty,
             "closing the notepad left what it showed in the window"
         );
@@ -9246,7 +9347,7 @@ mod tests {
         ui.set_busy(true);
         finish_notepad(&ui, &state, decrypted());
         assert_eq!(
-            shown(&ui),
+            shown(&ui, &state),
             empty,
             "a run that landed after the notepad closed put its output back"
         );
@@ -9975,9 +10076,7 @@ mod tests {
     }
 
     /// A key generated here with every user ID in `user_ids`, the first
-    /// primary, under `standard`. Key generation refuses a control character
-    /// but not a format character, such as an override, and reads a user ID
-    /// with no angle brackets as a name, whatever it holds.
+    /// primary, under `standard`.
     fn generated_with(
         user_ids: &[&str],
         standard: rpgp_core::keygen::Standard,
@@ -9986,6 +10085,15 @@ mod tests {
         request.user_ids = user_ids.iter().map(|uid| uid.to_string()).collect();
         request.standard = standard;
         rpgp_core::keygen::generate(&request).unwrap()
+    }
+
+    /// A foreign test certificate carrying arbitrary raw user IDs (including
+    /// bidi overrides and invisible format characters that `keygen::generate`
+    /// refuses to create for new keys).
+    fn generated_with_raw_user_ids(user_ids: &[&str]) -> rpgp_core::keygen::GeneratedKey {
+        let mut request = KeyGenRequest::new(user_ids[0]);
+        request.user_ids = user_ids.iter().map(|uid| uid.to_string()).collect();
+        rpgp_core::keygen::generate_unchecked(&request).unwrap()
     }
 
     /// A user ID is shown with whatever in it draws nothing, or turns the
@@ -10007,11 +10115,7 @@ mod tests {
         // a second user ID that differs from a third by a zero-width space.
         const SPOOF: &str = "Mallory \u{202E}gro.elpmaxe@ecila";
         const SHOWN: &str = "Mallory [U+202E]gro.elpmaxe@ecila";
-        let mallory = generated_with(
-            &[SPOOF, "Mal", "M\u{200B}al"],
-            rpgp_core::keygen::Standard::default(),
-        )
-        .cert;
+        let mallory = generated_with_raw_user_ids(&[SPOOF, "Mal", "M\u{200B}al"]).cert;
         let me = generated("Me <me@example.org>").cert;
         store.insert_secret(&mallory).unwrap();
         store.insert_secret(&me).unwrap();
@@ -10083,8 +10187,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("certs.d"), dir.path().join("secrets")).unwrap();
         const HIDDEN: &str = "M\u{200B}al";
-        let mallory = generated_with(&["Mal", HIDDEN], rpgp_core::keygen::Standard::default()).cert;
-        let me = generated_with(&["Me", HIDDEN], rpgp_core::keygen::Standard::default()).cert;
+        let mallory = generated_with_raw_user_ids(&["Mal", HIDDEN]).cert;
+        let me = generated_with_raw_user_ids(&["Me", HIDDEN]).cert;
         store.insert(&mallory).unwrap();
         store.insert_secret(&me).unwrap();
         let (mallory, me) = (mallory.fingerprint().to_hex(), me.fingerprint().to_hex());
@@ -10290,12 +10394,8 @@ mod tests {
         const ADDRESS: &str = "[U+202E]gro.elpmaxe@ecila[U+202C]";
         // The user's key hides a character as well, for the certification's
         // certifier.
-        let mallory = generated_with(&[SPOOF, "Mal"], rpgp_core::keygen::Standard::default()).cert;
-        let me = generated_with(
-            &["M\u{200B}e <me@example.org>"],
-            rpgp_core::keygen::Standard::default(),
-        )
-        .cert;
+        let mallory = generated_with_raw_user_ids(&[SPOOF, "Mal"]).cert;
+        let me = generated_with_raw_user_ids(&["M\u{200B}e <me@example.org>"]).cert;
         store.insert(&mallory).unwrap();
         store.insert_secret(&me).unwrap();
         let fingerprint = mallory.fingerprint().to_hex();
@@ -10457,11 +10557,7 @@ mod tests {
         const SHOWN: &str = "rPGP: import 0x1234 instead[U+000A][U+202E]detrevni";
         // The name the dialog gives the key, its primary user ID, hides a
         // character as well.
-        let key = generated_with(
-            &["M\u{200B}e <me@example.org>"],
-            rpgp_core::keygen::Standard::default(),
-        )
-        .cert;
+        let key = generated_with_raw_user_ids(&["M\u{200B}e <me@example.org>"]).cert;
         let fingerprint = key.fingerprint().to_hex();
         store.insert_secret(&key).unwrap();
 
@@ -10877,7 +10973,7 @@ mod tests {
 
         finish_notepad(&ui, &state, decrypted("Short and sweet."));
         assert_eq!(ui.get_np_output_shown(), "Short and sweet.");
-        assert_eq!(ui.get_np_output(), "Short and sweet.");
+        assert_eq!(lock(&state).np_output.as_str(), "Short and sweet.");
         assert_eq!(ui.get_np_output_note(), "");
     }
 
@@ -11211,12 +11307,14 @@ mod tests {
         show_decrypt_verify(&ui, &state, read, outcome);
         let row = slint::Model::row_data(&ui.get_dv_signatures(), 0)
             .expect("signature row must be populated");
-        assert_eq!(
-            ui.get_dv_tone() == 1,
+        assert!(
             row.authenticated,
-            "banner tone ({}) and signature pill (authenticated={}) must come from the same snapshot",
+            "signature row must retain the verified snapshot taken during run_decrypt_verify"
+        );
+        assert_eq!(
             ui.get_dv_tone(),
-            row.authenticated
+            1,
+            "banner tone must agree with the authenticated signature snapshot"
         );
     }
 
@@ -11567,6 +11665,11 @@ mod tests {
             lock(&state).store.lookup(&fp).is_err(),
             "lookup_import must not import into the store while busy"
         );
+
+        // Once not busy, the same callback arms `busy` and starts the import.
+        ui.set_busy(false);
+        ui.invoke_lookup_import(0);
+        assert!(ui.get_busy(), "lookup_import must proceed once not busy");
     }
 
     #[test]
@@ -11609,6 +11712,14 @@ mod tests {
         assert!(
             lock(&state).se_filter.is_empty(),
             "filter_recipients must not mutate se_filter while busy"
+        );
+
+        ui.set_busy(false);
+        ui.invoke_filter_recipients("alice".into());
+        assert_eq!(
+            lock(&state).se_filter,
+            "alice",
+            "filter_recipients must update se_filter once not busy"
         );
     }
 
@@ -11774,6 +11885,7 @@ mod tests {
                 sign: Some(rpgp_core::agent::AgentKey {
                     keygrip: "0123456789ABCDEF0123456789ABCDEF01234567".to_string(),
                     card_serial: None,
+                    on_card: false,
                 }),
                 ..Default::default()
             },

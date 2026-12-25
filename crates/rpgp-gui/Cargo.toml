@@ -98,6 +98,7 @@ rustix = { version = "1", features = ["process", "net"] }
 x11rb = { version = "0.13", default-features = false, features = ["res"] }
 
 [dev-dependencies]
+rpgp-core = { workspace = true, features = ["test-helpers"] }
 # ElementHandle::accessible_value, to assert on what the accessibility tree
 # actually publishes rather than trusting that input-type is enough.
 i-slint-backend-testing = "1.19"

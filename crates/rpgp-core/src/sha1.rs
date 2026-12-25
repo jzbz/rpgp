@@ -113,7 +113,15 @@ pub(crate) fn permissive() -> StandardPolicy<'static> {
 /// the certificate in and the offer is no longer open.
 pub fn blocked(cert: &Cert) -> bool {
     let now = SystemTime::now();
-    cert.with_policy(&crate::policy(), now).is_err() && cert.with_policy(&permissive(), now).is_ok()
+    let strict = crate::policy();
+    let strict_hard_revoked = matches!(
+        cert.revocation_status(&strict, now),
+        sequoia_openpgp::types::RevocationStatus::Revoked(sigs)
+            if crate::revoke::reported(sigs.iter().copied()).is_some_and(|(r, _)| r.is_hard())
+    );
+    !strict_hard_revoked
+        && cert.with_policy(&strict, now).is_err()
+        && cert.with_policy(&permissive(), now).is_ok()
 }
 
 /// Whether a signature made by this certificate would itself lean on SHA-1.
@@ -160,7 +168,7 @@ pub(crate) fn load_bearing(sig: &Signature, cert: &Cert, key: KeyHandle) -> bool
     }
 
     // The whole of what sequoia's stream verifier asked of this key under the
-    // policy it ran under (`parse/stream.rs`, sequoia-openpgp 2.4.1), asked
+    // policy it ran under (`parse/stream.rs`, sequoia-openpgp 2.5.x), asked
     // again strictly: that the key binds at the signature's creation time,
     // that the certificate and the key are both live, that neither is
     // revoked, and that the key may sign. Anything the two passes answer

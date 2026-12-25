@@ -3,23 +3,21 @@
 //!
 //! From 2.3 on, gpg-agent protects such a secret for export with a length that
 //! counts 8 bits for every byte it stores it in, leading zero bits included,
-//! where OpenPGP counts from the first bit set. sequoia-openpgp 2.4.1 refuses
-//! a secret written that way with "Malformed MPI", which rPGP passed on as a
-//! passphrase that does not unlock the key. A cv25519 scalar always has a
-//! clear top bit, so every encryption subkey GnuPG's defaults make came out
-//! that way: nothing encrypted to one could be read here, and its owner was
-//! told the passphrase was wrong. `secret::unlock` says what rPGP does about
-//! it now.
+//! where OpenPGP counts from the first bit set. Earlier `sequoia-openpgp` 2.4.x
+//! refused a secret written that way with "Malformed MPI", which rPGP passed on
+//! as a passphrase that did not unlock the key. `sequoia-openpgp` 2.5+ tolerates
+//! GnuPG's encoding directly; these real-GnuPG fixtures stay in the test suite
+//! to guard against regressions across Curve25519, NIST P-256/384/521, and
+//! unsupported Brainpool curves, and to verify `secret::unlock`'s distinction
+//! between a wrong passphrase and a damaged or unsupported secret key.
 //!
 //! The fixtures are four throwaway keys, each generated for this test alone
 //! in a GNUPGHOME of its own with gpg 2.4.9 and libgcrypt 1.12.4, and exported
 //! with the passphrase `fixture` — real gpg output, since the encoding GnuPG
-//! writes is the thing in question. Each was kept only once sequoia 2.4.1
-//! refused every one of its secrets with the right passphrase, and the P-521
-//! one only once both its secrets took the longest form GnuPG writes on that
-//! curve. The first test below checks the refusal before anything else,
-//! for every key but the Brainpool one, which the Brainpool test checks for
-//! itself. Every gpg call ran with
+//! writes is the thing in question. Each was originally captured when
+//! sequoia 2.4.1 refused every one of its secrets with the right passphrase,
+//! and the P-521 one only once both its secrets took the longest form GnuPG
+//! writes on that curve. Every gpg call ran with
 //! `--batch --pinentry-mode loopback --passphrase fixture`:
 //!
 //! ```text

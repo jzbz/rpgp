@@ -5405,6 +5405,7 @@ dependencies = [
  "chrono",
  "dirs 7.0.0",
  "reqwest",
+ "rustix 1.1.6",
  "rustls",
  "rustls-native-certs",
  "sequoia-cert-store",

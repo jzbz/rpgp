@@ -365,11 +365,12 @@ gpg-agent holds, a card key for one, is taken to belong to the first
 certificate in your store that carries it, version 6 fingerprints before
 version 4 ones and each version in hex order. So once you have imported a
 certificate that someone has bound your key to, and it comes before yours,
-messages the agent opens with that key are credited to him. A message he was
-sent and sends on to you then reads as meant for you, and signed messages that
-really were meant for you read as not valid, since their signatures name your
-certificate and not his; for that he need send you nothing. A secret key in
-rPGP's own store is out of his reach: a message it opens is credited to the
+messages the agent opens with that key are credited to him, and gpg-agent's
+pinentry prompt also displays his certificate's user ID when unlocking it. A
+message he was sent and sends on to you then reads as meant for you, and signed
+messages that really were meant for you read as not valid, since their
+signatures name your certificate and not his; for that he need send you
+nothing. A secret key in rPGP's own store is out of his reach: a message it opens is credited to the
 certificate that key is kept with. And where two certificates of your own carry
 one encryption key, as when a card's keys are added to a new certificate, a
 message whose signature names one of them can be credited to the other and read
@@ -419,9 +420,11 @@ retracted, and the UI keeps them apart:
   published. The Import button takes it: a revocation is a bare signature rather
   than a certificate, so it falls through `CertParser` to `read_revocation_file`,
   which checks each revocation in the file against the certificate it names
-  before anything is stored. Every one that verifies is applied, however many
-  the file holds and in however many armor blocks; the status line names what
-  was revoked, and says why about any that revoked nothing here. A revocation
+  before anything is stored (files are bounded to 1 MiB and 256 revocation
+  signatures, and compressed packets are refused). Every revocation that
+  verifies is applied across as many armor blocks as the file holds; the status
+  line names what was revoked, and says why about any that revoked nothing
+  here. A revocation
   made by a *designated revoker* — a key another certificate names as allowed
   to revoke it — is not applied, and Import says so, whether it comes alone or
   attached to the certificate as GnuPG's `--desig-revoke` writes it. One that
@@ -531,14 +534,15 @@ anew, and the newer binding supersedes the retirement. Anyone holding a copy of
 the key from between the two still sees it retired.
 
 A user ID is checked before it is bound, to a new key or to one you hold: it
-needs a name or an address, it cannot hold a control character, as text pasted
-with a tab or a carriage return in it would, and what stands between `<` and
-`>` has to be an e-mail address, or a URI, so `<>` and `Alice <alice>` are
-refused. A name alone, an address alone and a comment in parentheses before the
-address are all accepted, since keys made with GnuPG commonly carry each of
-them; GnuPG itself checks less, and makes a key for `<>`. A name the key
-already carries is not checked when it is added back, so one made elsewhere and
-retired here comes back as it was.
+needs a name or an address, cannot exceed 1024 bytes, cannot hold a control,
+bidi, or invisible format character (aside from contextual joiners inside
+non-ASCII text), and what stands between `<` and `>` has to be a single e-mail
+address or URI, so `<>` and `Alice <alice>` are refused. A name alone, an
+address alone and a comment in parentheses before the address are all accepted,
+since keys made with GnuPG commonly carry each of them; GnuPG itself checks
+less, and makes a key for `<>`. A name the key already carries is not checked
+when it is added back, so one made elsewhere and retired here comes back as it
+was.
 
 ## Smartcards and YubiKeys
 
@@ -1028,20 +1032,15 @@ Four caveats:
   roots instead, as the section on certifying above describes. A key of your
   own from GnuPG, imported or left with the agent, is not one until you tick
   Trust root in its details pane.
-- **Elliptic-curve keys are read the long way.** GnuPG 2.3 and later, exporting
-  a key with a passphrase, write an elliptic-curve secret with a length that
-  counts its leading zero bits, and Sequoia, the library rPGP is built on,
-  refuses that: every Curve25519 encryption subkey, about half of the Ed25519,
-  NIST P-256 and P-384 keys, and more of the P-521 and Brainpool ones. rPGP
-  decrypts such a secret a second time and takes it once the checksum GnuPG
-  wrote under the encryption holds and the secret proves to belong to the key's
-  public half. One that passes the checksum and fails that test is reported as
-  damaged, not as a wrong passphrase. The file in the secrets directory stays as
-  GnuPG wrote it, so this happens at every unlock, and the second decryption
-  leaves a whole copy of the secret in memory that is freed without being
-  cleared, where the ordinary one leaves at most its last few bytes. A key on a
-  Brainpool curve still cannot be used: this build has no support for those
-  curves.
+- **Elliptic-curve exports from GnuPG 2.3+.** GnuPG 2.3 and later, exporting a
+  key with a passphrase, write an elliptic-curve secret with an MPI bit length
+  that counts leading zero bits. `sequoia-openpgp` 2.5 tolerates that encoding
+  directly, so GnuPG exports of Curve25519, Ed25519, and NIST P-256/P-384/P-521
+  keys unlock without needing a second decryption pass. When a decrypted secret
+  still fails to parse, rPGP checks whether the passphrase authenticated the
+  checksum/AEAD tag so a damaged or unsupported secret key is reported as
+  damaged rather than as a wrong passphrase. A key on a Brainpool curve still
+  cannot be used: this build has no support for those curves.
 
 How each part of `~/.gnupg` comes across:
 

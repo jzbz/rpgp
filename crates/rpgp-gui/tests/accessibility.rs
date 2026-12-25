@@ -4419,6 +4419,13 @@ fn notepad_recipient_filter_is_disabled_while_busy() {
         Some(false),
         "NotepadDialog recipient filter must be disabled while busy"
     );
+
+    probe.set_busy(false);
+    assert_eq!(
+        filter.accessible_enabled(),
+        Some(true),
+        "NotepadDialog recipient filter must be enabled once not busy"
+    );
 }
 
 #[test]

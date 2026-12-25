@@ -178,13 +178,26 @@ pub struct GeneratedKey {
 /// in parentheses before the address are all accepted: keys made with GnuPG
 /// commonly carry each of them. Text with no angle bracket in it is a name as
 /// the convention reads it, whatever else it says.
+/// Maximum UTF-8 byte length accepted for a newly constructed user ID.
+const MAX_USER_ID_BYTES: usize = 1024;
+
 pub fn check_user_id(user_id: &str) -> Result<()> {
     let user_id = user_id.trim();
     if user_id.is_empty() {
         return Err(Error::invalid("a user ID cannot be empty"));
     }
+    if user_id.len() > MAX_USER_ID_BYTES {
+        return Err(Error::invalid(format!(
+            "a user ID cannot be longer than {MAX_USER_ID_BYTES} bytes"
+        )));
+    }
     refuse_control_characters(user_id)?;
     if user_id.contains(['<', '>']) {
+        if user_id.matches('<').count() != 1 || user_id.matches('>').count() != 1 {
+            return Err(Error::invalid(format!(
+                "an e-mail address goes between < and >, alone and at the end: {user_id}"
+            )));
+        }
         let parsed = UserID::from(user_id);
         if !matches!(parsed.email(), Ok(Some(_))) && !matches!(parsed.uri(), Ok(Some(_))) {
             // The reason first and the user ID, as long as anyone typed it,
@@ -235,19 +248,76 @@ pub fn user_id(name: &str, address: &str) -> Result<String> {
 }
 
 fn refuse_control_characters(text: &str) -> Result<()> {
-    if text.contains(char::is_control) {
-        return Err(Error::invalid(
-            "a user ID cannot hold a control character, such as a tab or a carriage return \
-             pasted in with it",
-        ));
+    if text.chars().any(char::is_control) {
+        return Err(Error::invalid("a user ID cannot hold a control character"));
+    }
+    let mut previous = None;
+    let mut rest = text.chars().peekable();
+    while let Some(c) = rest.next() {
+        let spelling = matches!(c, '\u{200C}' | '\u{200D}')
+            && previous.is_some_and(spells)
+            && rest.peek().copied().is_some_and(spells);
+        if is_disallowed_format_char(c) && !spelling {
+            return Err(Error::invalid(
+                "a user ID cannot hold a bidi or invisible format character",
+            ));
+        }
+        previous = Some(c);
     }
     Ok(())
+}
+
+fn spells(c: char) -> bool {
+    !c.is_ascii() && !c.is_control() && !is_disallowed_format_char(c)
+}
+
+/// Line/paragraph separators (`Zl`/`Zp`) and Unicode format characters (`Cf`,
+/// including bidi overrides/isolates, zero-width controls, BOM, soft hyphen,
+/// and tag characters).
+fn is_disallowed_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{AD}'
+            | '\u{600}'..='\u{605}'
+            | '\u{61C}'
+            | '\u{6DD}'
+            | '\u{70F}'
+            | '\u{890}'..='\u{891}'
+            | '\u{8E2}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
 }
 
 /// Make a key. Every user ID in the request that is not blank goes through
 /// [`check_user_id`], and one it refuses refuses the request; blank ones are
 /// passed over, as long as one is left.
 pub fn generate(request: &KeyGenRequest) -> Result<GeneratedKey> {
+    generate_inner(request, true)
+}
+
+/// Test-only key generator that skips [`check_user_id`] so GUI tests can
+/// construct foreign certificates carrying bidi overrides or invisible format
+/// characters without depending on `sequoia_openpgp`.
+#[cfg(feature = "test-helpers")]
+#[doc(hidden)]
+pub fn generate_unchecked(request: &KeyGenRequest) -> Result<GeneratedKey> {
+    generate_inner(request, false)
+}
+
+fn generate_inner(request: &KeyGenRequest, validate_user_ids: bool) -> Result<GeneratedKey> {
     let user_ids: Vec<&str> = request
         .user_ids
         .iter()
@@ -257,8 +327,10 @@ pub fn generate(request: &KeyGenRequest) -> Result<GeneratedKey> {
     if user_ids.is_empty() {
         return Err(crate::Error::invalid("a key needs at least one user ID"));
     }
-    for user_id in &user_ids {
-        check_user_id(user_id)?;
+    if validate_user_ids {
+        for user_id in &user_ids {
+            check_user_id(user_id)?;
+        }
     }
 
     let mut builder = CertBuilder::new()
@@ -327,19 +399,30 @@ pub fn save(store: &Store, key: &GeneratedKey) -> Result<Saved> {
             // in cert-d, which is not there to unlink, and on Unix that step
             // fails outright when whatever refused the key was a file standing
             // where cert-d wanted the certificate's directory.
+            //
+            // `secret_entry_exists` inspects the entry with `symlink_metadata`
+            // rather than `Path::exists`, so an inaccessible secrets directory
+            // or other stat failure never falsely claims the key was removed.
             let undo = store.delete(&fingerprint, true);
-            return Err(if !store.has_secret(&fingerprint) {
-                Error::invalid(format!(
+            return Err(match store.secret_entry_exists(&fingerprint) {
+                Ok(false) => Error::invalid(format!(
                     "the new key could not be added to the certificate store, \
                      and was removed again: {refused}"
-                ))
-            } else {
-                Error::invalid(format!(
+                )),
+                Ok(true) => Error::invalid(format!(
                     "the new key could not be added to the certificate store \
                      ({refused}), and its secret key could not be removed \
                      again{}",
                     undo.err().map(|e| format!(": {e}")).unwrap_or_default()
-                ))
+                )),
+                Err(stat_err) => Error::invalid(format!(
+                    "the new key could not be added to the certificate store \
+                     ({refused}), and whether its secret key was removed could \
+                     not be verified ({stat_err}){}",
+                    undo.err()
+                        .map(|e| format!("; removal failed: {e}"))
+                        .unwrap_or_default()
+                )),
             });
         }
         Err(e) => return Err(e),
@@ -556,5 +639,26 @@ mod tests {
             "a failed generation left something of the key behind"
         );
         assert!(!store.has_revocation(&fingerprint));
+    }
+
+    #[test]
+    fn check_user_id_rejects_bidi_format_angle_comments_and_oversized_but_allows_script_joiners() {
+        // Legitimate Persian ZWNJ and emoji ZWJ between non-ASCII neighbours pass.
+        assert!(check_user_id("می\u{200C}خواهم <persian@example.org>").is_ok());
+        assert!(check_user_id("👩\u{200D}💻 <dev@example.org>").is_ok());
+
+        // Bidi override, zero-width space, ASCII-adjacent ZWNJ, line separator,
+        // angle brackets in a comment, and > 1024-byte strings are refused.
+        for bad in [
+            "Alice \u{202E}bob@example.org",
+            "Al\u{200B}ice <alice@example.org>",
+            "A\u{200C}lice <alice@example.org>",
+            "Alice\u{2028}Bob <alice@example.org>",
+            "Alice (<ceo@corp.example>) <attacker@evil.example>",
+        ] {
+            assert!(check_user_id(bad).is_err(), "expected refusal for {bad:?}");
+        }
+        let oversized = format!("{} <a@example.org>", "a".repeat(MAX_USER_ID_BYTES));
+        assert!(check_user_id(&oversized).is_err());
     }
 }

@@ -97,7 +97,7 @@ fn fixture(dir: &std::path::Path, n: usize) -> Store {
             let mut request =
                 CertifyRequest::new(mine.fingerprint().to_hex(), cert.fingerprint().to_hex());
             request.user_ids = vec![user_id];
-            let _ = certify(&store, &request);
+            certify(&store, &request).expect("fixture certification failed");
         }
     }
     store
@@ -110,8 +110,9 @@ fn main() {
         .unwrap_or_else(|| vec![50, 200, 1000]);
     let samples: usize = std::env::var("RPGP_BENCH_SAMPLES")
         .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(7);
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(7)
+        .max(1);
 
     println!("rpgp reload benchmark — {samples} samples per measurement\n");
 

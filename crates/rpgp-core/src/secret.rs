@@ -12,14 +12,14 @@
 //! passphrase-protected, decrypt it, then turn it into something that can sign
 //! or decrypt. That is what lives here — so that if key material ever moves out
 //! of this process, this is the file that changes. It is also where a secret
-//! sequoia will not decrypt is given a second look, since GnuPG writes most of
-//! the elliptic-curve secrets it exports with a passphrase in a form sequoia
-//! refuses; see [`unlock`].
+//! that sequoia decrypts leniently or refuses is validated and canonicalized;
+//! see [`unlock`].
 //!
 //! Nothing here caches. A key is unlocked for one operation and dropped, and
-//! sequoia zeroes it on the way out, but for the one copy that second look
-//! leaves behind, which `cfb_plaintext` describes. See [`crate::store`] for
-//! what that does and does not protect against.
+//! sequoia zeroes it on the way out. The only exception is `cfb_plaintext`
+//! inside `recover`, which runs only when sequoia itself refuses a version 4
+//! CFB iterated-S2K SHA-1 secret (wrong passphrase or damaged ciphertext); see
+//! [`crate::store`] for what that does and does not protect against.
 
 use std::io::Read;
 
@@ -250,6 +250,20 @@ pub fn unlock<R: KeyRole>(
         .ok_or_else(|| Error::invalid("this key is passphrase-protected"))?
         .into();
     check_argon2(encrypted.s2k())?;
+    // Sequoia's AEAD secret-key parser accepts truncated ciphertexts shorter
+    // than the AEAD authentication tag, which triggers `debug_assert_eq!` in
+    // the RustCrypto AEAD backend during `Encrypted::decrypt`. Refuse those
+    // before entering `decrypt`.
+    if let Some(aead) = encrypted.aead_algo()
+        && let Ok(digest_size) = aead.digest_size()
+        && encrypted
+            .ciphertext()
+            .is_ok_and(|ct| ct.len() < digest_size)
+    {
+        return Err(Error::OpenPgp(
+            sequoia_openpgp::Error::InvalidArgument("Failed to decrypt secret key".into()).into(),
+        ));
+    }
     // What `Key::decrypt_secret` does, taken apart so that both what sequoia
     // leniently accepts and what it refuses can be validated before returning.
     let secret = match encrypted.decrypt(&key, &password) {
@@ -461,7 +475,7 @@ fn recover<R: KeyRole>(
 /// Whether an AEAD-protected secret was refused only after it had been
 /// authenticated, which a wrong passphrase cannot get past.
 ///
-/// In sequoia 2.4.1 `Encrypted::decrypt` decrypts and authenticates the whole
+/// In sequoia 2.5.x `Encrypted::decrypt` decrypts and authenticates the whole
 /// secret before it parses any of it. A failed authentication is
 /// `ManipulatedMessage` from EAX, and the AEAD crate's own error from OCB and
 /// GCM; what the parse refuses is a malformed MPI, or the end of the secret
@@ -558,17 +572,30 @@ pub(crate) fn belongs_to<P: KeyParts, R: KeyRole>(key: &Key<P, R>, secret: &Unen
         | PublicKeyAlgorithm::Ed25519
         | PublicKeyAlgorithm::Ed448
         | PublicKeyAlgorithm::ECDSA
+        | PublicKeyAlgorithm::DSA
         | PublicKeyAlgorithm::RSAEncryptSign
-        | PublicKeyAlgorithm::RSASign => {
-            let digest = [0x5a; 32];
-            pair.sign(HashAlgorithm::SHA256, &digest)
-                .and_then(|signature| public.verify(&signature, HashAlgorithm::SHA256, &digest))
+        | PublicKeyAlgorithm::RSASign
+        | PublicKeyAlgorithm::MLDSA65_Ed25519
+        | PublicKeyAlgorithm::MLDSA87_Ed448
+        | PublicKeyAlgorithm::SLHDSA128s
+        | PublicKeyAlgorithm::SLHDSA128f
+        | PublicKeyAlgorithm::SLHDSA256s => {
+            let (hash, digest): (HashAlgorithm, &[u8]) = match key.pk_algo() {
+                PublicKeyAlgorithm::MLDSA87_Ed448 | PublicKeyAlgorithm::SLHDSA256s => {
+                    (HashAlgorithm::SHA512, &[0x5a; 64])
+                }
+                _ => (HashAlgorithm::SHA256, &[0x5a; 32]),
+            };
+            pair.sign(hash, digest)
+                .and_then(|signature| public.verify(&signature, hash, digest))
                 .is_ok()
         }
         PublicKeyAlgorithm::ECDH
         | PublicKeyAlgorithm::X25519
         | PublicKeyAlgorithm::X448
-        | PublicKeyAlgorithm::RSAEncrypt => SessionKey::new(32)
+        | PublicKeyAlgorithm::RSAEncrypt
+        | PublicKeyAlgorithm::MLKEM768_X25519
+        | PublicKeyAlgorithm::MLKEM1024_X448 => SessionKey::new(32)
             .and_then(|sent| {
                 let opened = pair.decrypt(&public.encrypt(&sent)?, Some(sent.len()))?;
                 Ok(opened == sent)

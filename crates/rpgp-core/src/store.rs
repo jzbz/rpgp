@@ -98,6 +98,18 @@ pub struct Store {
     prefetched: AtomicBool,
 }
 
+/// Summary of a streamed import from [`Store::import_file_summary`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportSummary {
+    /// Total number of certificates stored.
+    pub stored: usize,
+    /// Number of stored certificates that carried secret key material.
+    pub secret_count: usize,
+    /// Display names of imported certificates carrying a revocation that names
+    /// a designated revoker, for [`crate::revoke::format_designated_revocations_note`].
+    pub designated_revocations: Vec<String>,
+}
+
 /// A certificate in the store, borrowed rather than copied.
 ///
 /// Behaves as a `&Cert` through [`Deref`](std::ops::Deref): every method a
@@ -168,30 +180,29 @@ impl Store {
 
         fs::create_dir_all(cert_dir)
             .map_err(|e| Error::io(format!("creating {}", cert_dir.display()), e))?;
-        fs::create_dir_all(secrets_dir)
-            .map_err(|e| Error::io(format!("creating {}", secrets_dir.display()), e))?;
+        create_private_dir_all(secrets_dir)?;
+
+        // The directory above the secrets. On Unix, restrict it before opening
+        // `write.lock` so a pre-existing group/world-writable data directory is
+        // tightened before the lock file is created inside it. On Windows,
+        // restricting a directory carries the new ACL down to everything in it
+        // (including a list another window is replacing), so it stays under the
+        // lock there. A bare relative name has no parent to speak of, and the
+        // current directory is not this function's to lock down.
+        let data_dir = secrets_dir
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty());
+        #[cfg(unix)]
+        if let Some(data_dir) = data_dir {
+            restrict(data_dir, 0o700)?;
+        }
 
         // Held for the sweep and the repair below, so that neither meets a
         // file that a writer taking the lock is still making.
         let lock_path = secrets_dir.with_file_name("write.lock");
         let held = StoreLock::acquire(&lock_path)?;
 
-        // The directory above the secrets. create_dir_all made it with the
-        // default mode, and on a group-writable umask anyone in the group could
-        // then rename a list of their own over trust-roots, or unlink
-        // imported-secrets and with it the record that a stranger's key is no
-        // trust root, whatever mode the files themselves had. Restricted under
-        // the lock like the rest of the repair, because on Windows restricting
-        // a directory carries the new ACL down to everything in it, a list
-        // another window is replacing included. Of what the store keeps in it,
-        // only the secrets directory, restricted below, and the lock file are
-        // made before this, and the lock file holds nothing: on Unix it is
-        // private from the start, and on Windows it takes the directory's ACL.
-        // A bare relative name has no parent to speak of, and the current
-        // directory is not this function's to lock down.
-        let data_dir = secrets_dir
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty());
+        #[cfg(not(unix))]
         if let Some(data_dir) = data_dir {
             restrict(data_dir, 0o700)?;
         }
@@ -230,8 +241,19 @@ impl Store {
         // The revocations directory too, when there is one. Anyone holding a
         // revocation certificate can retire the key it belongs to, and the
         // module doc has always claimed these are tightened on open — until
-        // now it was only the secrets that were.
-        if revocations_dir.is_dir() {
+        // now it was only the secrets that were. On Unix, inspect without
+        // following symlinks so a planted symlink cannot redirect chmod.
+        let revocations_is_dir = {
+            #[cfg(unix)]
+            {
+                fs::symlink_metadata(&revocations_dir).is_ok_and(|m| m.file_type().is_dir())
+            }
+            #[cfg(not(unix))]
+            {
+                revocations_dir.is_dir()
+            }
+        };
+        if revocations_is_dir {
             restrict(&revocations_dir, 0o700)?;
             for path in read_existing_files(&revocations_dir)? {
                 restrict_if_present(&path, 0o600)?;
@@ -246,7 +268,17 @@ impl Store {
         // world-readable and group-writable on a typical umask.
         for list in BOOKKEEPING {
             let path = secrets_dir.with_file_name(list);
-            if path.is_file() {
+            let is_regular = {
+                #[cfg(unix)]
+                {
+                    fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file())
+                }
+                #[cfg(not(unix))]
+                {
+                    path.is_file()
+                }
+            };
+            if is_regular {
                 restrict_if_present(&path, 0o600)?;
             }
         }
@@ -308,10 +340,18 @@ impl Store {
     /// the secret key, it would let a failed unlink leave an imported key a
     /// trust root.
     pub fn delete(&self, fingerprint: &str, secret_too: bool) -> Result<()> {
+        self.delete_reporting_secret(fingerprint, secret_too)
+            .map(|_| ())
+    }
+
+    /// Like [`Store::delete`], returning whether a secret key file existed for
+    /// `fingerprint` under the store lock before deletion.
+    pub fn delete_reporting_secret(&self, fingerprint: &str, secret_too: bool) -> Result<bool> {
         // Held throughout, so that no secret key can arrive from another
         // writer between the guard looking for one and the unlinks below.
         let held = self.lock()?;
-        if self.has_secret(fingerprint) && !secret_too {
+        let had_secret = self.secret_entry_exists(fingerprint)?;
+        if had_secret && !secret_too {
             return Err(Error::invalid(
                 "this certificate has a secret key; deleting it needs to be confirmed",
             ));
@@ -323,29 +363,28 @@ impl Store {
         update_list(&held, &self.sha1_path, fingerprint, false)?;
 
         // Then the secret. If this fails halfway, a store still holding the
-        // public certificate is the recoverable direction to fail in.
+        // public certificate (and primary secret if staging lookup fails) is
+        // the recoverable direction to fail in.
         if secret_too {
             let path = self.secret_path(fingerprint);
-            remove_if_present(&path)?;
-            // And whatever a crashed write of this key left beside it, which
-            // can be a whole copy of the key. With the lock held no write that
-            // takes it is in progress, so every staging file of this key is a
-            // leftover, or an older build's, which takes no lock: a write of a
-            // key being deleted is better failed than completed. A leftover
-            // that cannot be removed fails the delete, though the sweep on
-            // open lets one be: the user asked for this key to be gone, and a
-            // copy of it still on disk is what they need to hear about. The
-            // public certificate then stays, as above, and the next open tries
-            // the leftover again.
-            if let Some(target) = path.file_name().and_then(|name| name.to_str()) {
-                for leftover in read_staging_files(&self.secrets_dir, |name| {
+            // Collect staging and `.unreadable` leftovers BEFORE unlinking the
+            // primary secret file: if `secrets_dir` cannot be listed (e.g.
+            // mode 0o300), fail closed with `<FP>.pgp` still intact rather than
+            // leaving a half-deleted key beside leftover copies.
+            let leftovers = if let Some(target) = path.file_name().and_then(|name| name.to_str()) {
+                read_staging_files(&self.secrets_dir, |name| {
                     is_staging_for(name, target) || is_unreadable_backup_for(name, target)
-                })? {
-                    remove_if_present(&leftover)?;
-                }
+                })?
+            } else {
+                Vec::new()
+            };
+            remove_if_present(&path)?;
+            for leftover in leftovers {
+                remove_if_present(&leftover)?;
             }
         }
-        remove_if_present(&self.cert_path(fingerprint))
+        remove_if_present(&self.cert_path(fingerprint))?;
+        Ok(had_secret)
     }
 
     /// A second handle on the same directories, with caches of its own.
@@ -391,8 +430,7 @@ impl Store {
     /// leaves no file, and the delete dialog says there is no certificate.
     pub fn save_revocation(&self, fingerprint: &str, armored: &[u8]) -> Result<()> {
         let held = self.lock()?;
-        fs::create_dir_all(&self.revocations_dir)
-            .map_err(|e| Error::io(format!("creating {}", self.revocations_dir.display()), e))?;
+        create_private_dir_all(&self.revocations_dir)?;
         restrict(&self.revocations_dir, 0o700)?;
 
         // Anyone holding this file can retire the key it belongs to.
@@ -409,6 +447,13 @@ impl Store {
         update_list(&held, &self.roots_path, fingerprint, root)
     }
 
+    /// Flip whether `fingerprint` is in `trust-roots` under a single store lock,
+    /// returning the new state (`true` if now listed, `false` if removed).
+    pub fn toggle_trust_root(&self, fingerprint: &str) -> Result<bool> {
+        let held = self.lock()?;
+        toggle_list(&held, &self.roots_path, fingerprint)
+    }
+
     /// Fingerprints the user has allowed SHA-1 signatures from.
     ///
     /// Read [`crate::sha1`] before using this for anything: the list widens
@@ -421,6 +466,13 @@ impl Store {
     pub fn set_sha1_accepted(&self, fingerprint: &str, accepted: bool) -> Result<()> {
         let held = self.lock()?;
         update_list(&held, &self.sha1_path, fingerprint, accepted)
+    }
+
+    /// Flip whether `fingerprint` is in `sha1-accepted` under a single store
+    /// lock, returning the new state (`true` if now listed, `false` if removed).
+    pub fn toggle_sha1_accepted(&self, fingerprint: &str) -> Result<bool> {
+        let held = self.lock()?;
+        toggle_list(&held, &self.sha1_path, fingerprint)
     }
 
     /// The user's SHA-1 opt-in, resolved against the store.
@@ -568,12 +620,25 @@ impl Store {
                 "certificate carries no valid secret key material",
             ));
         }
+        self.insert_imported_secret_sanitized(&sanitized)
+    }
+
+    /// Store an already-sanitized incoming transferable secret key without
+    /// running [`sanitize_incoming_secret`] a second time.
+    fn insert_imported_secret_sanitized(&self, sanitized: &Cert) -> Result<()> {
         let held = self.lock()?;
         let fingerprint = sanitized.fingerprint().to_hex();
-        if !self.has_secret(&fingerprint) {
+        let path = self.secret_path(&fingerprint);
+        let existing = read_existing_secret(&path)?;
+        // Only treat an existing file as a locally owned secret key when it
+        // parses as a valid TSK. If the file is missing or damaged/unparseable
+        // (and will be moved aside by `write_secret_over`), mark the incoming
+        // key as imported so importing over a corrupt file never creates an
+        // implicit trust root.
+        if !matches!(&existing, ExistingSecret::Valid(c) if c.is_tsk()) {
             self.mark_imported_secret(&held, &fingerprint)?;
         }
-        let merged = self.write_secret(&held, &sanitized)?;
+        let merged = self.write_secret_over(&held, &path, existing, sanitized, true)?;
         drop(held);
         self.insert_public_half(&merged)
     }
@@ -766,7 +831,11 @@ impl Store {
         // match first. Verification is not one of those callers — it wants
         // every certificate that could have made the signature rather than
         // the best guess at one, and goes through [`Store::lookup_all`].
-        let found = self.certs.lookup_by_cert_or_subkey(&handle)?;
+        let found = match self.certs.lookup_by_cert_or_subkey(&handle) {
+            Ok(found) => found,
+            Err(e) if is_not_found(&e) => return Err(Error::NoSuchCert(handle.to_string())),
+            Err(e) => return Err(e.into()),
+        };
         let chosen = found
             .iter()
             .find(|c| sequoia_openpgp::KeyHandle::from(c.fingerprint()).aliases(&handle))
@@ -911,6 +980,49 @@ impl Store {
             .map_err(|e| Error::PublicCertNotUpdated(Box::new(e)))
     }
 
+    /// Update an existing secret key file under the store lock without
+    /// resurrecting a key that was deleted concurrently.
+    ///
+    /// Reads the current secret key file while holding [`StoreLock`] (returning
+    /// [`Error::NoSecretKey`] if absent), passes it to `update`, writes the
+    /// result back atomically under the same lock, and—when `update_public` is
+    /// true—merges the public half into cert-d after releasing the lock.
+    pub(crate) fn update_secret_if_present(
+        &self,
+        fingerprint: &str,
+        update_public: bool,
+        update: impl FnOnce(Cert) -> Result<Cert>,
+    ) -> Result<Cert> {
+        let held = self.lock()?;
+        let path = self.secret_path(fingerprint);
+        let existing = match fs::read(&path) {
+            Ok(bytes) => {
+                let bytes = zeroize::Zeroizing::new(bytes);
+                Cert::from_bytes(&bytes)?
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(Error::NoSecretKey(fingerprint.to_string()));
+            }
+            Err(e) => return Err(Error::io(format!("reading {}", path.display()), e)),
+        };
+        let updated = update(existing.clone())?;
+        if !updated.is_tsk() {
+            return Err(Error::invalid("certificate carries no secret key material"));
+        }
+        let merged = self.write_secret_over(
+            &held,
+            &path,
+            ExistingSecret::Valid(Box::new(existing)),
+            &updated,
+            false,
+        )?;
+        drop(held);
+        if update_public {
+            self.insert_public_half(&merged)?;
+        }
+        Ok(merged)
+    }
+
     /// Merge `cert` into the secret key file and write it back, returning what
     /// was written. The read and the write both happen under `held`, so no
     /// other writer's merge can land between them and be lost.
@@ -919,7 +1031,22 @@ impl Store {
             return Err(Error::invalid("certificate carries no secret key material"));
         }
         let path = self.secret_path(&cert.fingerprint().to_hex());
+        let existing = read_existing_secret(&path)?;
+        self.write_secret_over(held, &path, existing, cert, false)
+    }
 
+    /// Complete a locked secret-key write given the pre-read `existing` state
+    /// of `path`. When `pre_sanitized` is true, `cert` has already passed
+    /// [`sanitize_incoming_secret`] and unencrypted secret packets need not be
+    /// re-verified.
+    fn write_secret_over(
+        &self,
+        held: &StoreLock,
+        path: &Path,
+        existing: ExistingSecret,
+        cert: &Cert,
+        pre_sanitized: bool,
+    ) -> Result<Cert> {
         // Merged with what is already there, never written over it. This used
         // to serialise whatever it was handed straight onto the path: a file
         // holding a key's only copy of its secret material was replaced
@@ -934,50 +1061,52 @@ impl Store {
         //
         // A file that will not parse is moved aside rather than overwritten:
         // it cannot be merged, and destroying it is the failure this whole
-        // function now exists to prevent.
-        // Read bytes first so OS I/O errors (EACCES, EMFILE, sharing
-        // violations) fail closed as Error::Io rather than renaming a healthy
-        // secret key file aside to `.unreadable`. Only a file whose bytes fail
-        // to parse as an OpenPGP certificate is moved aside.
-        let cert = match fs::read(&path) {
-            Ok(bytes) => {
-                let bytes = zeroize::Zeroizing::new(bytes);
-                match Cert::from_bytes(&bytes) {
-                    Ok(existing) => merge_secret(existing, cert)?,
-                    Err(_) => {
-                        let sanitized = sanitize_incoming_secret(cert)?;
-                        if !sanitized.is_tsk() {
-                            return Err(Error::invalid(
-                                "certificate carries no valid secret key material",
-                            ));
-                        }
-                        let mut aside = path.clone();
-                        aside.as_mut_os_string().push(".unreadable");
-                        for n in 1..1000 {
-                            if !aside.exists() && fs::symlink_metadata(&aside).is_err() {
-                                break;
-                            }
-                            aside = path.clone();
-                            aside.as_mut_os_string().push(format!(".unreadable.{n}"));
-                        }
-                        if aside.exists() || fs::symlink_metadata(&aside).is_ok() {
-                            return Err(Error::io(
-                                format!("moving unreadable {} aside", path.display()),
-                                io::Error::new(
-                                    io::ErrorKind::AlreadyExists,
-                                    "too many unreadable secret key backups",
-                                ),
-                            ));
-                        }
-                        fs::rename(&path, &aside).map_err(|e| {
-                            Error::io(format!("moving unreadable {} aside", path.display()), e)
-                        })?;
-                        sanitized
-                    }
+        // function now exists to prevent. If replacing `path` afterwards fails,
+        // the backup is renamed back so `path` is not left missing.
+        let mut moved_aside: Option<PathBuf> = None;
+        let cert = match existing {
+            ExistingSecret::Valid(existing) => merge_secret(*existing, cert, pre_sanitized)?,
+            ExistingSecret::Unreadable => {
+                let sanitized = if pre_sanitized {
+                    cert.clone()
+                } else {
+                    sanitize_incoming_secret(cert)?
+                };
+                if !sanitized.is_tsk() {
+                    return Err(Error::invalid(
+                        "certificate carries no valid secret key material",
+                    ));
                 }
+                let mut aside = path.to_path_buf();
+                aside.as_mut_os_string().push(".unreadable");
+                for n in 1..1000 {
+                    if !entry_exists(&aside)? {
+                        break;
+                    }
+                    aside = path.to_path_buf();
+                    aside.as_mut_os_string().push(format!(".unreadable.{n}"));
+                }
+                if entry_exists(&aside)? {
+                    return Err(Error::io(
+                        format!("moving unreadable {} aside", path.display()),
+                        io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            "too many unreadable secret key backups",
+                        ),
+                    ));
+                }
+                fs::rename(path, &aside).map_err(|e| {
+                    Error::io(format!("moving unreadable {} aside", path.display()), e)
+                })?;
+                moved_aside = Some(aside);
+                sanitized
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let sanitized = sanitize_incoming_secret(cert)?;
+            ExistingSecret::Missing => {
+                let sanitized = if pre_sanitized {
+                    cert.clone()
+                } else {
+                    sanitize_incoming_secret(cert)?
+                };
                 if !sanitized.is_tsk() {
                     return Err(Error::invalid(
                         "certificate carries no valid secret key material",
@@ -985,13 +1114,17 @@ impl Store {
                 }
                 sanitized
             }
-            Err(e) => return Err(Error::io(format!("reading {}", path.display()), e)),
         };
 
         // Staged beside the target and renamed into place, so a crash while
         // serialising leaves the previous file rather than a truncated one;
         // see `replace_private`.
-        replace_private(held, &path, |file| Ok(cert.as_tsk().serialize(file)?))?;
+        if let Err(err) = replace_private(held, path, |file| Ok(cert.as_tsk().serialize(file)?)) {
+            if let Some(aside) = moved_aside {
+                let _ = fs::rename(&aside, path);
+            }
+            return Err(err);
+        }
         Ok(cert)
     }
 
@@ -1043,10 +1176,20 @@ impl Store {
     /// The secret key for `fingerprint`, if this store holds one.
     pub fn secret_cert(&self, fingerprint: &str) -> Result<Cert> {
         let path = self.secret_path(fingerprint);
-        if !path.exists() {
-            return Err(Error::NoSecretKey(fingerprint.to_string()));
-        }
-        Ok(Cert::from_file(&path)?)
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => zeroize::Zeroizing::new(bytes),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(Error::NoSecretKey(fingerprint.to_string()));
+            }
+            Err(e) => return Err(Error::io(format!("reading {}", path.display()), e)),
+        };
+        Ok(Cert::from_bytes(&bytes)?)
+    }
+
+    /// Whether a directory entry currently exists at `fingerprint`'s secret
+    /// key path, propagating I/O errors instead of collapsing them to `false`.
+    pub(crate) fn secret_entry_exists(&self, fingerprint: &str) -> Result<bool> {
+        entry_exists(&self.secret_path(fingerprint))
     }
 
     /// Everything the store knows about `fingerprint`, both halves at once.
@@ -1077,19 +1220,37 @@ impl Store {
     ///
     /// The secret half is the base, so its key material is what survives and
     /// the public half contributes signatures only. Where there is no secret
-    /// half this is [`Store::lookup`].
+    /// half this is [`Store::lookup`]. Real I/O, parse, or cert-d errors are
+    /// propagated rather than silently falling back to a stale copy.
     pub fn full_cert(&self, fingerprint: &str) -> Result<Cert> {
-        let Ok(secret) = self.secret_cert(fingerprint) else {
-            return self.lookup(fingerprint);
+        let secret = match self.secret_cert(fingerprint) {
+            Ok(secret) => secret,
+            Err(Error::NoSecretKey(_)) => return self.lookup(fingerprint),
+            Err(e) => return Err(e),
         };
-        let Ok(public) = self.lookup(fingerprint) else {
-            return Ok(secret);
+        self.full_cert_from(&secret)
+    }
+
+    /// Merge an already-loaded `secret` certificate with any public packets
+    /// (such as revocations or newer self-signatures) held in cert-d.
+    ///
+    /// Falls back to `secret` only when cert-d has no matching certificate
+    /// ([`Error::NoSuchCert`]); real cert-d read/parse errors fail closed.
+    pub(crate) fn full_cert_from(&self, secret: &Cert) -> Result<Cert> {
+        let fingerprint = secret.fingerprint().to_hex();
+        let public = match self.lookup(&fingerprint) {
+            Ok(public) => public,
+            Err(Error::NoSuchCert(_)) => return Ok(secret.clone()),
+            Err(e) => return Err(e),
         };
         // `lookup` searches subkeys as well, so it can answer with a
         // certificate other than the one asked for; `merge_public` reports that
         // as a primary key mismatch, and the secret half is then the whole of
         // what this store knows about the fingerprint.
-        Ok(secret.clone().merge_public(public).unwrap_or(secret))
+        Ok(secret
+            .clone()
+            .merge_public(public)
+            .unwrap_or_else(|_| secret.clone()))
     }
 
     pub fn has_secret(&self, fingerprint: &str) -> bool {
@@ -1125,6 +1286,12 @@ impl Store {
     /// was stored before it stays, and the error is [`Error::ImportStopped`],
     /// as for a certificate that cannot be stored.
     pub fn import_keybox(&self, path: impl AsRef<Path>) -> Result<Vec<Cert>> {
+        let mut imported = Vec::new();
+        self.import_keybox_each(path.as_ref(), |cert| imported.push(cert))?;
+        Ok(imported)
+    }
+
+    fn import_keybox_each(&self, path: &Path, mut on_cert: impl FnMut(Cert)) -> Result<()> {
         use sequoia_ipc::keybox::{Keybox, KeyboxRecord, KeyboxRecordType};
 
         /// The longest record this reads, and so the most of the file it
@@ -1142,7 +1309,6 @@ impl Store {
         /// short for any record is.
         const MAX_RECORD: usize = 16 * 1024 * 1024;
 
-        let path = path.as_ref();
         let reading = |e| Error::io(format!("reading {}", path.display()), e);
         let mut file = std::io::BufReader::new(fs::File::open(path).map_err(reading)?);
         // Up to `limit` bytes from where the file is, onto the end of
@@ -1161,19 +1327,19 @@ impl Store {
         // does not match, which is one to pass over. Here each turn moves past
         // a record of at least six bytes or returns, so the walk ends whatever
         // sequoia-ipc makes of a record.
-        let mut imported = Vec::new();
+        let mut stored = 0usize;
         let mut at = 0;
         loop {
             // A record opens with its own length, four bytes big-endian that
             // count themselves, and then a byte each for its type and version.
             let mut record = Vec::with_capacity(4);
-            read_up_to(&mut record, 4).map_err(|e| stopped_after(&imported, reading(e)))?;
+            read_up_to(&mut record, 4).map_err(|e| stopped_after_count(stored, reading(e)))?;
             if record.is_empty() {
                 break;
             }
             let cut_short = || {
-                stopped_after(
-                    &imported,
+                stopped_after_count(
+                    stored,
                     Error::invalid(format!(
                         "{} ends before the end of the Keybox record that starts at byte {at}",
                         path.display()
@@ -1187,8 +1353,8 @@ impl Store {
                 return Err(cut_short());
             };
             if !(6..=MAX_RECORD).contains(&length) {
-                return Err(stopped_after(
-                    &imported,
+                return Err(stopped_after_count(
+                    stored,
                     Error::invalid(format!(
                         "{} is damaged at byte {at}: a Keybox record cannot be {length} \
                          bytes long",
@@ -1200,7 +1366,7 @@ impl Store {
             // known to be one a record can have.
             record.reserve_exact(length - 4);
             read_up_to(&mut record, length - 4)
-                .map_err(|e| stopped_after(&imported, reading(e)))?;
+                .map_err(|e| stopped_after_count(stored, reading(e)))?;
             if record.len() < length {
                 return Err(cut_short());
             }
@@ -1231,17 +1397,18 @@ impl Store {
             let cert = cert.strip_secret_key_material();
             // One that cannot be stored stops the import; see import_file.
             self.insert(&cert)
-                .map_err(|e| stopped_after(&imported, e))?;
-            imported.push(cert);
+                .map_err(|e| stopped_after_count(stored, e))?;
+            stored += 1;
+            on_cert(cert);
         }
 
-        if imported.is_empty() {
+        if stored == 0 {
             return Err(Error::invalid(format!(
                 "{} holds no OpenPGP certificates",
                 path.display()
             )));
         }
-        Ok(imported)
+        Ok(())
     }
 
     /// Import every certificate in a keyring or armored file.
@@ -1259,8 +1426,32 @@ impl Store {
     /// GnuPG Keybox goes to [`Store::import_keybox`], which stops in the same
     /// way at a record it cannot read.
     pub fn import_file(&self, path: impl AsRef<Path>) -> Result<Vec<Cert>> {
-        let path = path.as_ref();
+        let mut imported = Vec::new();
+        self.import_file_each(path.as_ref(), |cert| imported.push(cert))?;
+        Ok(imported)
+    }
 
+    /// Stream an import from `path` without keeping every parsed [`Cert`] in
+    /// memory, returning only the counts and designated-revocation summary.
+    pub fn import_file_summary(&self, path: impl AsRef<Path>) -> Result<ImportSummary> {
+        let mut summary = ImportSummary {
+            stored: 0,
+            secret_count: 0,
+            designated_revocations: Vec::new(),
+        };
+        self.import_file_each(path.as_ref(), |cert| {
+            summary.stored += 1;
+            if cert.is_tsk() {
+                summary.secret_count += 1;
+            }
+            if let Some(name) = crate::revoke::designated_revocation_name(&cert) {
+                summary.designated_revocations.push(name);
+            }
+        })?;
+        Ok(summary)
+    }
+
+    fn import_file_each(&self, path: &Path, mut on_cert: impl FnMut(Cert)) -> Result<()> {
         // A Keybox announces itself with "KBXf" eight bytes in. Sniffing beats
         // trusting the extension: people rename these files.
         let mut magic = [0u8; 12];
@@ -1268,11 +1459,11 @@ impl Store {
             && std::io::Read::read_exact(&mut file, &mut magic).is_ok()
             && &magic[8..12] == b"KBXf"
         {
-            return self.import_keybox(path);
+            return self.import_keybox_each(path, on_cert);
         }
 
         let parser = sequoia_openpgp::cert::CertParser::from_file(path)?;
-        let mut imported = Vec::new();
+        let mut stored_count = 0usize;
         let mut skipped = 0usize;
         for cert in parser {
             // CertParser reports a certificate it cannot parse and carries on
@@ -1285,12 +1476,13 @@ impl Store {
                 continue;
             };
             let (cert, stored) = if cert.is_tsk() {
-                let sanitized =
-                    sanitize_incoming_secret(&cert).map_err(|e| stopped_after(&imported, e))?;
+                let sanitized = sanitize_incoming_secret(&cert)
+                    .map_err(|e| stopped_after_count(stored_count, e))?;
                 if sanitized.is_tsk() {
-                    // insert_imported_secret, not insert_secret: a secret key that
-                    // arrived in a file is not thereby one the user trusts.
-                    let res = self.insert_imported_secret(&sanitized);
+                    // insert_imported_secret_sanitized, not insert_secret: a
+                    // secret key that arrived in a file is not thereby one the
+                    // user trusts, and `sanitized` has already been verified.
+                    let res = self.insert_imported_secret_sanitized(&sanitized);
                     (sanitized, res)
                 } else {
                     let res = self.insert(&sanitized);
@@ -1300,10 +1492,11 @@ impl Store {
                 let res = self.insert(&cert);
                 (cert, res)
             };
-            stored.map_err(|e| stopped_after(&imported, e))?;
-            imported.push(cert);
+            stored.map_err(|e| stopped_after_count(stored_count, e))?;
+            stored_count += 1;
+            on_cert(cert);
         }
-        if imported.is_empty() {
+        if stored_count == 0 {
             return Err(Error::invalid(if skipped == 0 {
                 format!("{} contains no OpenPGP certificates", path.display())
             } else {
@@ -1313,7 +1506,7 @@ impl Store {
                 )
             }));
         }
-        Ok(imported)
+        Ok(())
     }
 
     /// Write certificates to an ASCII-armored file.
@@ -1372,6 +1565,62 @@ impl Store {
     }
 }
 
+/// State of an existing secret-key file read before a locked write.
+enum ExistingSecret {
+    Missing,
+    Unreadable,
+    Valid(Box<Cert>),
+}
+
+/// Read and parse an existing secret-key file. OS I/O errors fail closed as
+/// [`Error::Io`] rather than triggering `.unreadable` rename-aside.
+fn read_existing_secret(path: &Path) -> Result<ExistingSecret> {
+    match fs::read(path) {
+        Ok(bytes) => {
+            let bytes = zeroize::Zeroizing::new(bytes);
+            match Cert::from_bytes(&bytes) {
+                Ok(existing) => Ok(ExistingSecret::Valid(Box::new(existing))),
+                Err(_) => Ok(ExistingSecret::Unreadable),
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(ExistingSecret::Missing),
+        Err(e) => Err(Error::io(format!("reading {}", path.display()), e)),
+    }
+}
+
+/// Whether any filesystem entry (regular file, directory, symlink including a
+/// dangling one, or special file) occupies `path`.
+///
+/// Unlike [`Path::exists`], this inspects the entry itself via
+/// [`fs::symlink_metadata`] so dangling symlinks are reported as existing and
+/// unexpected I/O errors (such as `EACCES`) propagate instead of looking like
+/// absence.
+pub(crate) fn entry_exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(Error::io(format!("checking {}", path.display()), e)),
+    }
+}
+
+/// Strip incoming unencrypted secret-key packets whose material does not belong
+/// to their public key (for algorithms and curves this build supports).
+fn sanitize_incoming_secret(incoming: &Cert) -> Result<Cert> {
+    Ok(Cert::from_packets(
+        incoming
+            .clone()
+            .into_tsk()
+            .set_filter(|key| match key.secret() {
+                sequoia_openpgp::packet::key::SecretKeyMaterial::Unencrypted(unencrypted) => {
+                    !crate::secret::key_is_supported(key)
+                        || crate::secret::belongs_to(key, unencrypted)
+                }
+                _ => true,
+            })
+            .into_packets(),
+    )?)
+}
+
 /// Merge an incoming transferable secret key into the copy already stored,
 /// deciding key by key which secret survives.
 ///
@@ -1407,25 +1656,7 @@ impl Store {
 /// and nothing but secrets is taken out of them, so there should be nothing
 /// left to reject; and an error here stops the write and leaves the stored
 /// file exactly as it was, which is the direction to fail in.
-/// Strip incoming unencrypted secret-key packets whose material does not belong
-/// to their public key (for algorithms and curves this build supports).
-fn sanitize_incoming_secret(incoming: &Cert) -> Result<Cert> {
-    Ok(Cert::from_packets(
-        incoming
-            .clone()
-            .into_tsk()
-            .set_filter(|key| match key.secret() {
-                sequoia_openpgp::packet::key::SecretKeyMaterial::Unencrypted(unencrypted) => {
-                    !crate::secret::key_is_supported(key)
-                        || crate::secret::belongs_to(key, unencrypted)
-                }
-                _ => true,
-            })
-            .into_packets(),
-    )?)
-}
-
-fn merge_secret(existing: Cert, incoming: &Cert) -> Result<Cert> {
+fn merge_secret(existing: Cert, incoming: &Cert, pre_sanitized: bool) -> Result<Cert> {
     // Keyed by fingerprint rather than by role, so a key bound as both the
     // primary and a subkey is one entry. `keys()` walks the primary and every
     // subkey, including ones no policy accepts, which is what is wanted here:
@@ -1455,7 +1686,8 @@ fn merge_secret(existing: Cert, incoming: &Cert) -> Result<Cert> {
                 }
                 match key.secret() {
                     sequoia_openpgp::packet::key::SecretKeyMaterial::Unencrypted(unencrypted) => {
-                        !crate::secret::key_is_supported(key)
+                        pre_sanitized
+                            || !crate::secret::key_is_supported(key)
                             || crate::secret::belongs_to(key, unencrypted)
                     }
                     other => crate::secret::is_usable(other) || !held_any.contains(&fp),
@@ -1468,10 +1700,10 @@ fn merge_secret(existing: Cert, incoming: &Cert) -> Result<Cert> {
 }
 
 /// What an import returns when it cannot store a certificate, or read a
-/// Keybox record, having stored those in `imported` before it.
-fn stopped_after(imported: &[Cert], source: Error) -> Error {
+/// Keybox record, having stored `stored` certificates before it.
+fn stopped_after_count(stored: usize, source: Error) -> Error {
     Error::ImportStopped {
-        stored: imported.len(),
+        stored,
         source: Box::new(source),
     }
 }
@@ -1612,6 +1844,26 @@ fn update_list(held: &StoreLock, path: &Path, fingerprint: &str, listed: bool) -
     write_private_atomic(held, path, text.as_bytes())
 }
 
+/// Flip `fingerprint`'s presence on a bookkeeping list under `held`, returning
+/// its new state.
+fn toggle_list(held: &StoreLock, path: &Path, fingerprint: &str) -> Result<bool> {
+    let key = list_key(fingerprint);
+    if key.is_empty() {
+        return Ok(false);
+    }
+    let mut list = read_list(path)?;
+    let listed = if list.remove(&key) {
+        false
+    } else {
+        list.insert(key);
+        true
+    };
+    let mut text = list.into_iter().collect::<Vec<_>>().join("\n");
+    text.push('\n');
+    write_private_atomic(held, path, text.as_bytes())?;
+    Ok(listed)
+}
+
 /// Unlink `path`, treating "it was not there" as success.
 fn remove_if_present(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
@@ -1633,7 +1885,19 @@ fn read_existing_files(dir: &Path) -> Result<Vec<PathBuf>> {
     for entry in entries {
         let entry = entry.map_err(|e| Error::io(format!("reading {}", dir.display()), e))?;
         let path = entry.path();
-        if path.is_file() {
+        // On Unix, inspect without following symlinks so `Store::open`'s
+        // permission repair never chmods a symlink target outside the store.
+        let is_regular = {
+            #[cfg(unix)]
+            {
+                fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file())
+            }
+            #[cfg(not(unix))]
+            {
+                path.is_file()
+            }
+        };
+        if is_regular {
             files.push(path);
         }
     }
@@ -1812,8 +2076,45 @@ fn replace_private(
         // Best effort: the error going back is the one that matters, and a
         // file this cannot remove is swept by the next open.
         let _ = fs::remove_file(&staging);
+        return replaced;
     }
-    replaced
+    // Sync the parent directory on Unix so the rename entry itself survives
+    // sudden power loss.
+    #[cfg(unix)]
+    if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        sync_dir(dir)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> Result<()> {
+    let file =
+        fs::File::open(dir).map_err(|e| Error::io(format!("syncing {}", dir.display()), e))?;
+    match file.sync_all() {
+        Ok(()) => Ok(()),
+        // Some virtual/FUSE filesystems do not support fsync on directories.
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => Ok(()),
+        Err(e) => Err(Error::io(format!("syncing {}", dir.display()), e)),
+    }
+}
+
+/// Create `path` (and missing parents) with private (`0o700`) permissions from
+/// creation time on Unix, avoiding a default-umask creation window.
+fn create_private_dir_all(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)
+            .map_err(|e| Error::io(format!("creating {}", path.display()), e))
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(path).map_err(|e| Error::io(format!("creating {}", path.display()), e))
+    }
 }
 
 /// Replace a file the store keeps for itself with `bytes`, atomically and
@@ -1897,11 +2198,34 @@ impl StoreLock {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+            // Refuse symlinks (`O_NOFOLLOW`) and never block on a FIFO
+            // (`O_NONBLOCK`) planted at the lock path.
+            options.mode(0o600).custom_flags(
+                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+            );
         }
         let file = options
             .open(path)
             .map_err(|e| Error::io(format!("opening {}", path.display()), e))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = file
+                .metadata()
+                .map_err(|e| Error::io(format!("opening {}", path.display()), e))?;
+            if !meta.is_file() {
+                return Err(Error::io(
+                    format!("opening {}", path.display()),
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "lock path is not a regular file",
+                    ),
+                ));
+            }
+            // Tighten an existing lock file through the opened descriptor.
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| Error::io(format!("restricting {}", path.display()), e))?;
+        }
 
         // Polled rather than blocked on, so that the wait can end.
         let deadline = Instant::now() + patience;
@@ -6221,6 +6545,10 @@ mod tests {
             "expected Error::Io, got {err:?}"
         );
         assert!(
+            store.has_secret(&fp),
+            "primary secret key must remain intact when secrets_dir cannot be listed"
+        );
+        assert!(
             store.lookup(&fp).is_ok(),
             "public certificate must remain when secret staging cleanup fails"
         );
@@ -6440,5 +6768,150 @@ mod tests {
             .expect("Store::certs must tolerate malformed files in shared cert-d");
         assert_eq!(certs.len(), 1);
         assert_eq!(certs[0].fingerprint(), alice.fingerprint());
+    }
+
+    #[test]
+    fn importing_a_secret_over_a_corrupt_file_marks_it_imported() {
+        let (dir, store) = scratch();
+        let stranger = crate::keygen::generate(&crate::keygen::KeyGenRequest::new(
+            "Stranger <stranger@example.org>",
+        ))
+        .unwrap()
+        .cert;
+        let fp = stranger.fingerprint().to_hex();
+
+        let corrupt = dir.path().join("secrets").join(format!("{fp}.pgp"));
+        fs::write(&corrupt, b"corrupt bytes").unwrap();
+
+        store.insert_imported_secret(&stranger).unwrap();
+        assert!(
+            store.imported_secrets().unwrap().contains(&fp),
+            "secret imported over a corrupt file must be marked imported"
+        );
+        assert!(
+            !store.effective_roots().unwrap().contains(&fp),
+            "secret imported over a corrupt file must never become an implicit trust root"
+        );
+    }
+
+    #[test]
+    fn toggle_trust_root_and_sha1_accepted_flip_atomically() {
+        let (_dir, store) = scratch();
+        let fp = "AB".repeat(20);
+        assert!(store.toggle_trust_root(&fp).unwrap());
+        assert!(store.trust_roots().unwrap().contains(&fp));
+        assert!(!store.toggle_trust_root(&fp).unwrap());
+        assert!(!store.trust_roots().unwrap().contains(&fp));
+
+        assert!(store.toggle_sha1_accepted(&fp).unwrap());
+        assert!(store.sha1_accepted().unwrap().contains(&fp));
+        assert!(!store.toggle_sha1_accepted(&fp).unwrap());
+        assert!(!store.sha1_accepted().unwrap().contains(&fp));
+    }
+
+    #[test]
+    fn full_cert_propagates_corrupt_secret_instead_of_falling_back() {
+        let (dir, store) = scratch();
+        let alice = crate::keygen::generate(&crate::keygen::KeyGenRequest::new(
+            "Alice <alice@example.org>",
+        ))
+        .unwrap()
+        .cert;
+        let fp = alice.fingerprint().to_hex();
+        store.insert_secret(&alice).unwrap();
+
+        fs::write(
+            dir.path().join("secrets").join(format!("{fp}.pgp")),
+            b"not openpgp",
+        )
+        .unwrap();
+
+        let err = store
+            .full_cert(&fp)
+            .expect_err("corrupt secret file must propagate error instead of falling back");
+        assert!(matches!(err, Error::OpenPgp(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn update_secret_if_present_does_not_resurrect_deleted_secret() {
+        let (_dir, store) = scratch();
+        let alice = crate::keygen::generate(&crate::keygen::KeyGenRequest::new(
+            "Alice <alice@example.org>",
+        ))
+        .unwrap()
+        .cert;
+        let fp = alice.fingerprint().to_hex();
+        store.insert_secret(&alice).unwrap();
+        store.delete(&fp, true).unwrap();
+
+        let err = store
+            .update_secret_if_present(&fp, true, Ok)
+            .expect_err("must fail with NoSecretKey when secret was deleted");
+        assert!(matches!(err, Error::NoSecretKey(_)), "got {err:?}");
+        assert!(!store.has_secret(&fp));
+    }
+
+    #[test]
+    fn import_file_summary_matches_import_file_counts() {
+        let (dir, store) = scratch();
+        let alice = crate::keygen::generate(&crate::keygen::KeyGenRequest::new(
+            "Alice <alice@example.org>",
+        ))
+        .unwrap()
+        .cert;
+        let bob =
+            crate::keygen::generate(&crate::keygen::KeyGenRequest::new("Bob <bob@example.org>"))
+                .unwrap()
+                .cert;
+
+        let path = dir.path().join("bundle.pgp");
+        let mut bytes = Vec::new();
+        alice.as_tsk().serialize(&mut bytes).unwrap();
+        bob.strip_secret_key_material()
+            .serialize(&mut bytes)
+            .unwrap();
+        fs::write(&path, bytes).unwrap();
+
+        let summary = store.import_file_summary(&path).unwrap();
+        assert_eq!(summary.stored, 2);
+        assert_eq!(summary.secret_count, 1);
+        assert!(summary.designated_revocations.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_lock_refuses_symlink_and_fifo_and_open_skips_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        fs::write(&outside, b"keep my mode").unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let lock_link = dir.path().join("write.lock");
+        std::os::unix::fs::symlink(&outside, &lock_link).unwrap();
+        assert!(
+            StoreLock::acquire_within(&lock_link, Duration::from_millis(50)).is_err(),
+            "StoreLock must refuse a symlink at write.lock"
+        );
+        assert_eq!(
+            fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+            0o644,
+            "refused lock symlink must not alter target permissions"
+        );
+
+        // Store::open must not chmod a symlink planted in secrets/ or at trust-roots.
+        let data_dir = dir.path().join("rpgp");
+        let secrets_dir = data_dir.join("secrets");
+        fs::create_dir_all(&secrets_dir).unwrap();
+        std::os::unix::fs::symlink(&outside, secrets_dir.join("planted.pgp")).unwrap();
+        std::os::unix::fs::symlink(&outside, data_dir.join("trust-roots")).unwrap();
+
+        let _store = Store::open(dir.path().join("certs.d"), &secrets_dir).unwrap();
+        assert_eq!(
+            fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+            0o644,
+            "Store::open must not follow symlinks when tightening permissions"
+        );
     }
 }

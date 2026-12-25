@@ -7,6 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Enables test-only helpers (such as generating certificates with raw,
+# unchecked user IDs for GUI display-sanitization tests) without exposing
+# `sequoia_openpgp` types in `rpgp-gui`.
+test-helpers = []
+
 [dependencies]
 sequoia-openpgp.workspace = true
 sequoia-cert-store.workspace = true
@@ -27,6 +33,12 @@ dirs.workspace = true
 chrono.workspace = true
 
 zeroize.workspace = true
+
+# `O_NOFOLLOW | O_NONBLOCK` for the store lock file on Unix, without
+# hardcoding platform-specific flag bits. Already in Cargo.lock via the GUI
+# crate, so this adds no new crate.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 # Windows ACLs for the secret-key store. windows-sys rather than `windows`:
 # it is already in the lock via tokio, tempfile and dirs-sys, so this unifies

@@ -255,9 +255,17 @@ impl CertSummary {
         // Only asked when the certificate has already failed, which keeps it
         // off the hot path: a store full of ordinary certificates pays nothing
         // for this, and a certificate that is unusable anyway is worth one more
-        // check to find out whether the user can do something about it.
-        let sha1_blocked =
-            valid.is_none() && cert.with_policy(&crate::sha1::permissive(), now).is_ok();
+        // check to find out whether the user can do something about it. Skip
+        // when the certificate is already hard-revoked under the strict policy,
+        // since accepting SHA-1 cannot make a hard-revoked certificate usable.
+        let strict_hard_revoked = matches!(
+            &revocation,
+            RevocationStatus::Revoked(sigs)
+                if !relaxed && crate::revoke::reported(sigs.iter().copied()).is_some_and(|(r, _)| r.is_hard())
+        );
+        let sha1_blocked = valid.is_none()
+            && !strict_hard_revoked
+            && cert.with_policy(&crate::sha1::permissive(), now).is_ok();
 
         // What the row is searched by, resolved exactly as the name above it
         // is: the policy-valid identities, else the ones the certificate has
@@ -278,10 +286,16 @@ impl CertSummary {
                     bound
                 }
             }
-            None => cert
-                .userids()
-                .map(|ua| String::from_utf8_lossy(ua.userid().value()).into_owned())
-                .collect(),
+            None => {
+                let signed: Vec<String> = self_signed_user_ids(cert).collect();
+                if signed.is_empty() {
+                    cert.userids()
+                        .map(|ua| String::from_utf8_lossy(ua.userid().value()).into_owned())
+                        .collect()
+                } else {
+                    signed
+                }
+            }
         };
 
         let primary_user_id = primary_user_id(cert, valid.as_ref());
@@ -310,10 +324,17 @@ impl CertSummary {
         // because that one was judged strictly to begin with and `valid` is
         // already the answer.
         let strict_policy = (!revoked && relaxed).then(crate::policy);
+        let strict_revoked = strict_policy.as_ref().is_some_and(|strict| {
+            matches!(
+                cert.revocation_status(strict, now),
+                RevocationStatus::Revoked(_)
+            )
+        });
         let strictly_valid = strict_policy
             .as_ref()
+            .filter(|_| !strict_revoked)
             .and_then(|strict| cert.with_policy(strict, now).ok());
-        let usable = match (revoked, relaxed) {
+        let usable = match (revoked || strict_revoked, relaxed) {
             (true, _) => None,
             (false, false) => valid.as_ref(),
             (false, true) => strictly_valid.as_ref(),
@@ -613,26 +634,29 @@ pub fn subkeys_with(cert: &Cert, policy: &dyn Policy) -> Vec<SubkeySummary> {
 
     // ValidKeyAmalgamation has no revocation_status; ask the iterator for the
     // revoked ones and match on fingerprint.
-    let revoked: std::collections::HashSet<String> = valid
+    let revoked: std::collections::HashSet<sequoia_openpgp::Fingerprint> = valid
         .keys()
         .subkeys()
         .revoked(true)
-        .map(|ka| ka.key().fingerprint().to_hex())
+        .map(|ka| ka.key().fingerprint())
         .collect();
 
     valid
         .keys()
         .subkeys()
-        .map(|ka| SubkeySummary {
-            fingerprint: ka.key().fingerprint().to_hex(),
-            algorithm: format!("{}", ka.key().pk_algo()),
-            created: ka.key().creation_time(),
-            expires: ka.key_expiration_time(),
-            can_sign: ka.for_signing(),
-            can_encrypt: ka.for_transport_encryption() || ka.for_storage_encryption(),
-            can_certify: ka.for_certification(),
-            revoked: revoked.contains(&ka.key().fingerprint().to_hex()),
-            has_secret: ka.key().has_secret(),
+        .map(|ka| {
+            let fp = ka.key().fingerprint();
+            SubkeySummary {
+                fingerprint: fp.to_hex(),
+                algorithm: format!("{}", ka.key().pk_algo()),
+                created: ka.key().creation_time(),
+                expires: ka.key_expiration_time(),
+                can_sign: ka.for_signing(),
+                can_encrypt: ka.for_transport_encryption() || ka.for_storage_encryption(),
+                can_certify: ka.for_certification(),
+                revoked: revoked.contains(&fp),
+                has_secret: ka.key().has_secret(),
+            }
         })
         .collect()
 }
@@ -1022,6 +1046,21 @@ mod tests {
         assert!(
             !no_cert_summary.can_certify,
             "a subkey C flag must not set can_certify when primary lacks certification"
+        );
+
+        // An expired primary key must not set can_certify.
+        let day = std::time::Duration::from_secs(24 * 60 * 60);
+        let (expired_cert, _) = sequoia_openpgp::cert::CertBuilder::new()
+            .add_userid("Expired <expired@example.org>")
+            .set_creation_time(SystemTime::now() - 2 * day)
+            .set_validity_period(day)
+            .generate()
+            .unwrap();
+        let expired_summary = CertSummary::from_cert(&expired_cert);
+        assert_eq!(expired_summary.validity, Validity::Expired);
+        assert!(
+            !expired_summary.can_certify,
+            "an expired primary key must not set can_certify"
         );
     }
 

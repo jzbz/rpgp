@@ -27,10 +27,96 @@
 //! platform does is tested on any of them.
 
 use std::ffi::OsString;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use sequoia_gpg_agent::{Error, gnupg};
+
+/// Maximum time a single `gpgconf` or `cygpath` subprocess may run before
+/// being killed and reaped.
+const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum bytes read from stdout or stderr of `gpgconf` / `cygpath`.
+const MAX_SUBPROCESS_OUTPUT: usize = 1024 * 1024;
+
+/// Run `command` with bounded output and a wall-clock timeout, killing and
+/// reaping the child if it exceeds `timeout` or floods its pipes.
+fn run_bounded(command: &mut Command, timeout: Duration) -> std::io::Result<Output> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn()?;
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+
+    let read_capped = |stream: Option<std::process::ChildStdout>| {
+        std::thread::spawn(move || -> std::io::Result<(Vec<u8>, bool)> {
+            let mut buf = Vec::new();
+            if let Some(s) = stream {
+                s.take((MAX_SUBPROCESS_OUTPUT + 1) as u64)
+                    .read_to_end(&mut buf)?;
+            }
+            let overflowed = buf.len() > MAX_SUBPROCESS_OUTPUT;
+            if overflowed {
+                buf.truncate(MAX_SUBPROCESS_OUTPUT);
+            }
+            Ok((buf, overflowed))
+        })
+    };
+    let read_capped_err = |stream: Option<std::process::ChildStderr>| {
+        std::thread::spawn(move || -> std::io::Result<(Vec<u8>, bool)> {
+            let mut buf = Vec::new();
+            if let Some(s) = stream {
+                s.take((MAX_SUBPROCESS_OUTPUT + 1) as u64)
+                    .read_to_end(&mut buf)?;
+            }
+            let overflowed = buf.len() > MAX_SUBPROCESS_OUTPUT;
+            if overflowed {
+                buf.truncate(MAX_SUBPROCESS_OUTPUT);
+            }
+            Ok((buf, overflowed))
+        })
+    };
+
+    let out_handle = read_capped(stdout.take());
+    let err_handle = read_capped_err(stderr.take());
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_handle.join();
+            let _ = err_handle.join();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "subprocess did not exit in time",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    let (stdout, out_overflowed) = out_handle
+        .join()
+        .map_err(|_| std::io::Error::other("stdout reader panicked"))??;
+    let (stderr, err_overflowed) = err_handle
+        .join()
+        .map_err(|_| std::io::Error::other("stderr reader panicked"))??;
+    if out_overflowed || err_overflowed {
+        return Err(std::io::Error::other("subprocess output exceeded limit"));
+    }
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
 
 /// The kinds of system whose GnuPG differs in where gpgconf is, and in how a
 /// path is written.
@@ -111,6 +197,7 @@ fn installed(platform: Platform, var: &dyn Fn(&str) -> Option<OsString>) -> Vec<
         Platform::Windows => ["ProgramFiles(x86)", "ProgramFiles"]
             .into_iter()
             .filter_map(var)
+            .filter(|dir| platform.absolute(Path::new(dir)))
             .map(|mut dir| {
                 dir.push(r"\GnuPG\bin");
                 PathBuf::from(dir)
@@ -164,15 +251,14 @@ fn locate_cygpath(
 /// absolute `cygpath.exe` binary.
 fn translate_cygpath(cygpath: &Path, unix_path: &Path) -> Result<PathBuf, Error> {
     let mut command = Command::new(cygpath);
-    command.arg("--windows").arg(unix_path);
+    command.arg("--windows").arg("--").arg(unix_path);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    let output = command
-        .output()
+    let output = run_bounded(&mut command, SUBPROCESS_TIMEOUT)
         .map_err(|e| gnupg::Error::GPGConf(format!("running {}: {e}", cygpath.display())))?;
     if !output.status.success() {
         return Err(
@@ -181,15 +267,24 @@ fn translate_cygpath(cygpath: &Path, unix_path: &Path) -> Result<PathBuf, Error>
     }
     let translated = String::from_utf8(output.stdout).map_err(|e| e.utf8_error())?;
     let trimmed = translated.trim_end_matches(['\r', '\n']);
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.contains(['\r', '\n', '\0']) {
         return Err(gnupg::Error::GPGConf(format!(
-            "{} returned an empty path for {}",
+            "{} returned an invalid path for {}",
             cygpath.display(),
             unix_path.display()
         ))
         .into());
     }
-    Ok(PathBuf::from(trimmed))
+    let path = PathBuf::from(trimmed);
+    if !Platform::Windows.absolute(&path) {
+        return Err(gnupg::Error::GPGConf(format!(
+            "{} returned a non-absolute path for {}",
+            cygpath.display(),
+            unix_path.display()
+        ))
+        .into());
+    }
+    Ok(path)
 }
 
 /// Whether `file` is a program that can be run: a file, and on Unix one some
@@ -244,9 +339,15 @@ fn parse(listing: &[u8]) -> Result<Dirs, Error> {
             _ => continue,
         };
         let value = String::from_utf8(unescape(&line[colon + 1..])).map_err(|e| e.utf8_error())?;
+        if value.contains('\0') {
+            return Err(
+                gnupg::Error::GPGConf("gpgconf printed a path containing NUL".into()).into(),
+            );
+        }
         *slot = Some(PathBuf::from(value));
     }
     let agent_socket = agent_socket
+        .filter(|path| !path.as_os_str().is_empty())
         .ok_or_else(|| gnupg::Error::GPGConf("gpgconf named no socket for gpg-agent".into()))?;
     Ok(Dirs {
         homedir,
@@ -299,11 +400,10 @@ enum Route {
     /// has systemd start the agent, which makes the missing home as it
     /// starts, just as a first run of `gpg` would.
     Never(PathBuf),
-    /// Leave both to sequoia-gpg-agent's `Context`: the gpgconf found is a
-    /// Cygwin or MSYS2 build, which names a drive as `/c/` or `/cygdrive/c/`,
-    /// and only `cygpath` turns such a path into one Windows opens. A PATH
-    /// that holds that gpgconf holds its `cygpath` too, and this is how every
-    /// connection was made before, which for such a build worked.
+    /// Translate reported POSIX paths via an explicit absolute `cygpath.exe`:
+    /// the gpgconf found on Windows is a Cygwin or MSYS2 build, which names a
+    /// drive as `/c/` or `/cygdrive/c/`, and `cygpath.exe` turns such a path
+    /// into one Windows opens.
     Cygpath,
 }
 
@@ -330,6 +430,10 @@ impl Gpgconf {
     /// What gpgconf printed when run with `args`, or why it failed, in the
     /// words sequoia-gpg-agent used.
     fn run(&self, args: &[&str]) -> Result<Vec<u8>, Error> {
+        self.run_within(args, SUBPROCESS_TIMEOUT)
+    }
+
+    fn run_within(&self, args: &[&str], timeout: Duration) -> Result<Vec<u8>, Error> {
         let mut command = Command::new(&self.program);
         if let Some(homedir) = &self.homedir {
             // GNUPGHOME as well, as sequoia-gpg-agent sets it: gpgconf does
@@ -350,7 +454,7 @@ impl Gpgconf {
             command.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let output = command.output().map_err(|e| match e.kind() {
+        let output = run_bounded(&mut command, timeout).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => gnupg::Error::GPGConfMissing,
             _ => gnupg::Error::GPGConf(e.to_string()),
         })?;
@@ -366,17 +470,23 @@ impl Gpgconf {
     /// Start the agent for this home, as sequoia-gpg-agent's `Context::start`
     /// does: make its socket directory first, as far as that works, since an
     /// agent for a home other than the default listens in one only if it is
-    /// there when the agent starts.
+    /// there when the agent starts. Both steps share one [`SUBPROCESS_TIMEOUT`].
     fn launch_agent(&self) -> Result<(), Error> {
-        let _ = self.run(&["--create-socketdir"]);
-        self.run(&["--launch", "gpg-agent"]).map_err(|e| match e {
-            Error::GnuPG(gnupg::Error::GPGConf(message))
-                if message.contains("probably not installed") =>
-            {
-                gnupg::Error::ComponentMissing("gpg-agent".into()).into()
-            }
-            e => e,
-        })?;
+        let deadline = Instant::now() + SUBPROCESS_TIMEOUT;
+        let _ = self.run_within(&["--create-socketdir"], SUBPROCESS_TIMEOUT);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(gnupg::Error::GPGConf("launching gpg-agent timed out".into()).into());
+        }
+        self.run_within(&["--launch", "gpg-agent"], remaining)
+            .map_err(|e| match e {
+                Error::GnuPG(gnupg::Error::GPGConf(message))
+                    if message.contains("probably not installed") =>
+                {
+                    gnupg::Error::ComponentMissing("gpg-agent".into()).into()
+                }
+                e => e,
+            })?;
         Ok(())
     }
 }
@@ -428,14 +538,32 @@ pub(super) fn find(homedir: Option<PathBuf>) -> Result<Found, Error> {
     let dirs = parse(&gpgconf.run(&["--list-dirs"])?)?;
 
     Ok(match route(Platform::OURS, &dirs, &Path::exists) {
-        Route::Launch => Found {
-            socket: dirs.agent_socket,
-            starter: Starter::Gpgconf(gpgconf),
-        },
-        Route::Never(home) => Found {
-            socket: dirs.agent_socket,
-            starter: Starter::Never(home),
-        },
+        Route::Launch => {
+            if !Platform::OURS.absolute(&dirs.agent_socket) {
+                return Err(gnupg::Error::GPGConf(format!(
+                    "gpgconf reported a non-absolute agent socket: {}",
+                    dirs.agent_socket.display()
+                ))
+                .into());
+            }
+            Found {
+                socket: dirs.agent_socket,
+                starter: Starter::Gpgconf(gpgconf),
+            }
+        }
+        Route::Never(home) => {
+            if !Platform::OURS.absolute(&dirs.agent_socket) {
+                return Err(gnupg::Error::GPGConf(format!(
+                    "gpgconf reported a non-absolute agent socket: {}",
+                    dirs.agent_socket.display()
+                ))
+                .into());
+            }
+            Found {
+                socket: dirs.agent_socket,
+                starter: Starter::Never(home),
+            }
+        }
         Route::Cygpath => {
             let cygpath = locate_cygpath(
                 Platform::OURS,
@@ -845,5 +973,37 @@ mod tests {
             &|_| true,
         );
         assert_eq!(found, None);
+    }
+
+    #[test]
+    fn parse_rejects_empty_and_nul_agent_socket() {
+        assert!(parse(b"agent-socket:\n").is_err());
+        assert!(parse(b"agent-socket:/tmp/a%00b\n").is_err());
+    }
+
+    #[test]
+    fn windows_installed_ignores_relative_program_files_env() {
+        let relative = |name: &str| match name {
+            "ProgramFiles(x86)" => Some(OsString::from(r"relative\dir")),
+            "ProgramFiles" => Some(OsString::from(r"\root-relative")),
+            _ => None,
+        };
+        assert!(installed(Platform::Windows, &relative).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_bounded_kills_a_hanging_subprocess_at_timeout() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg("sleep 30");
+        let start = Instant::now();
+        let err = run_bounded(&mut cmd, Duration::from_millis(120))
+            .expect_err("hanging subprocess must time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "timed out too slowly: {:?}",
+            start.elapsed()
+        );
     }
 }

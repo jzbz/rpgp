@@ -6,7 +6,7 @@
 //! really do belong to this key". It is the raw material the web of trust in
 //! [`crate::wot`] reasons over.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, SystemTime};
 
 use sequoia_openpgp::Cert;
@@ -16,7 +16,7 @@ use sequoia_openpgp::packet::Key;
 use sequoia_openpgp::packet::Signature;
 use sequoia_openpgp::packet::key::{PublicParts, UnspecifiedRole};
 use sequoia_openpgp::packet::signature::SignatureBuilder;
-use sequoia_openpgp::policy::HashAlgoSecurity;
+use sequoia_openpgp::policy::{HashAlgoSecurity, Policy as _};
 use sequoia_openpgp::types::{RevocationStatus, SignatureType};
 use sequoia_wot::CertificationError;
 
@@ -261,7 +261,7 @@ pub fn certify(store: &Store, request: &CertifyRequest) -> Result<Cert> {
     // implementation that does not share sequoia-wot's rules.
     let now = SystemTime::now();
     let target_named = || format!("{} (the key being certified)", primary_user_id(&target));
-    match target.with_policy(&policy, now) {
+    let subject = match target.with_policy(&policy, now) {
         Err(_) => {
             return Err(Error::invalid(format!(
                 "{} is not valid under the standard policy",
@@ -283,8 +283,8 @@ pub fn certify(store: &Store, request: &CertifyRequest) -> Result<Cert> {
                 }
             )));
         }
-        Ok(_) => {}
-    }
+        Ok(subject) => subject,
+    };
 
     // Every user ID is settled before anything is unlocked, as well, and so is
     // the date each certification will carry.
@@ -295,6 +295,19 @@ pub fn certify(store: &Store, request: &CertifyRequest) -> Result<Cert> {
         // on somebody's behalf; the rule and its history live in
         // `cert::resolve_user_id`, which the withdrawal paths ask as well.
         let amalgamation = crate::cert::resolve_user_id(&target, wanted)?;
+
+        // Refuse user IDs that are not self-signed/bound under the standard
+        // policy: an attacker can staple an arbitrary UserID packet onto
+        // someone else's certificate in transit, and certifying an unbound
+        // name would vouch for an identity the key's owner never claimed.
+        if !subject
+            .userids()
+            .any(|bound| bound.userid() == amalgamation.userid())
+        {
+            return Err(Error::invalid(format!(
+                "{wanted} is not bound to this certificate by a valid self-signature"
+            )));
+        }
 
         // A user ID its owner has retracted is not ours to vouch for. Signing
         // one publishes an attestation binding a name the holder has disowned
@@ -448,8 +461,14 @@ pub(crate) fn own_certifications<'a>(
     certifier: &Cert,
 ) -> impl Iterator<Item = &'a Signature> {
     let userid = ua.userid();
+    let policy = policy();
     ua.certifications()
         .filter(move |sig| crate::cert::issued_by(sig, certifier))
+        .filter(move |sig| {
+            policy
+                .signature(sig, HashAlgoSecurity::CollisionResistance)
+                .is_ok()
+        })
         .filter(move |sig| {
             (*sig)
                 .clone()
@@ -470,8 +489,14 @@ pub(crate) fn own_withdrawals<'a>(
     certifier: &Cert,
 ) -> impl Iterator<Item = &'a Signature> {
     let userid = ua.userid();
+    let policy = policy();
     ua.other_revocations()
         .filter(move |sig| crate::cert::issued_by(sig, certifier))
+        .filter(move |sig| {
+            policy
+                .signature(sig, HashAlgoSecurity::CollisionResistance)
+                .is_ok()
+        })
         .filter(move |sig| {
             (*sig)
                 .clone()
@@ -525,23 +550,46 @@ pub(crate) fn standing<'a>(
     ua: &UserIDAmalgamation<'a>,
     now: SystemTime,
 ) -> Vec<(&'a Signature, Standing)> {
-    let policy = policy();
-    let named = ua
+    let named: Vec<&'a Signature> = ua
         .certifications()
-        .filter(|sig| crate::cert::issued_by(sig, certifier));
+        .filter(|sig| crate::cert::issued_by(sig, certifier))
+        .collect();
+    standing_over(certifier, target, ua, &named, now)
+}
+
+/// Evaluate standing over an explicit slice of candidate certification
+/// signatures (allowing [`certifications_with_agent`] to pass only already-
+/// verified signatures instead of re-verifying forged packets).
+fn standing_over<'a>(
+    certifier: &Cert,
+    target: &'a Cert,
+    ua: &UserIDAmalgamation<'a>,
+    candidates: &[&'a Signature],
+    now: SystemTime,
+) -> Vec<(&'a Signature, Standing)> {
+    let policy = policy();
 
     // sequoia-wot considers neither end without a valid certificate as of the
     // reference time, and passes over a user ID that is not UTF-8 before
     // looking at any certification of it. A target that is not valid now is
     // [`Standing::TargetNotValid`] for every certification of it.
     let Ok(subject) = target.with_policy(&policy, now) else {
-        return named.map(|sig| (sig, Standing::TargetNotValid)).collect();
+        return candidates
+            .iter()
+            .map(|&sig| (sig, Standing::TargetNotValid))
+            .collect();
     };
     let Ok(issuer) = certifier.with_policy(&policy, now) else {
-        return named.map(|sig| (sig, Standing::Rejected)).collect();
+        return candidates
+            .iter()
+            .map(|&sig| (sig, Standing::Rejected))
+            .collect();
     };
     if std::str::from_utf8(ua.userid().value()).is_err() {
-        return named.map(|sig| (sig, Standing::Rejected)).collect();
+        return candidates
+            .iter()
+            .map(|&sig| (sig, Standing::Rejected))
+            .collect();
     }
 
     // sequoia-wot sets a certification dated ahead of the reference time
@@ -584,8 +632,9 @@ pub(crate) fn standing<'a>(
         }
     };
 
-    let mut verdicts: Vec<(&'a Signature, Standing)> = named
-        .map(|signature| {
+    let mut verdicts: Vec<(&'a Signature, Standing)> = candidates
+        .iter()
+        .map(|&signature| {
             let standing = match verdict(&issuer, ua, &subject, signature) {
                 Standing::NotYet => ahead(signature),
                 standing => standing,
@@ -635,6 +684,17 @@ fn verdict(
                 .is_some_and(|cutoff| cutoff <= at)
         })
     };
+
+    // sequoia-wot 0.15.2 calls `RegexSet::from_signature(sig).expect(...)` on
+    // trust signatures, which panics if a signature's regular-expression
+    // subpackets fail regex compilation (for example by exceeding `regex`'s
+    // nesting or compiled-size limit). Reject them cleanly before reaching
+    // sequoia-wot.
+    if signature.trust_signature().is_some()
+        && sequoia_openpgp::regex::RegexSet::from_signature(signature).is_err()
+    {
+        return Standing::Rejected;
+    }
 
     match sequoia_wot::Certification::try_from_signature(issuer, Some(ua), subject, signature) {
         Ok(_) => Standing::Stands,
@@ -842,14 +902,26 @@ pub fn certifications_with_agent(
             // What is reported when nothing verifies is decided once, after
             // the loop: the first issuer that resolved and failed, as before,
             // and failing that the last one that did not resolve.
+            const MAX_ISSUERS: usize = 64;
             let mut by_subkey: Option<String> = None;
             let mut failed: Option<String> = None;
             let mut unresolved: Option<String> = None;
+            // Cap distinct issuer handles inspected per signature so an
+            // attacker-crafted signature carrying thousands of unhashed issuer
+            // subpackets cannot stall certification listing.
+            let mut seen_handles: HashSet<String> = HashSet::new();
             // A certificate is often named twice, by fingerprint and by key
             // ID, and one that failed once fails again.
-            let mut tried: Vec<String> = Vec::new();
+            let mut tried: HashSet<String> = HashSet::new();
             for handle in signature.get_issuers() {
                 let handle = handle.to_string();
+                if seen_handles.contains(&handle) {
+                    continue;
+                }
+                if seen_handles.len() >= MAX_ISSUERS {
+                    break;
+                }
+                seen_handles.insert(handle.clone());
 
                 // Verify before attributing, not after. get_issuers() reports
                 // the issuer subpackets from both the hashed and the unhashed
@@ -861,9 +933,9 @@ pub fn certifications_with_agent(
                 let resolved = certifiers.entry(handle.clone()).or_insert_with(|| {
                     let certifier = store.lookup_ref(&handle).ok()?;
                     let policy = policy();
-                    let subkeys = certifier
-                        .with_policy(&policy, None)
-                        .ok()
+                    let valid = certifier.with_policy(&policy, SystemTime::now()).ok();
+                    let subkeys = valid
+                        .as_ref()
                         .into_iter()
                         .flat_map(|valid| {
                             valid
@@ -876,6 +948,7 @@ pub fn certifications_with_agent(
                         })
                         .collect();
                     let fingerprint = certifier.fingerprint().to_hex();
+                    let name = crate::cert::primary_user_id(&certifier, valid.as_ref());
                     Some(Certifier {
                         primary: certifier
                             .primary_key()
@@ -883,7 +956,7 @@ pub fn certifications_with_agent(
                             .clone()
                             .role_into_unspecified(),
                         subkeys,
-                        name: primary_user_id(&certifier),
+                        name,
                         by_me: secrets.contains(&fingerprint) || agent_held.contains(&fingerprint),
                         fingerprint,
                     })
@@ -895,10 +968,9 @@ pub fn certifications_with_agent(
                     unresolved = Some(handle);
                     continue;
                 };
-                if tried.contains(&resolved.fingerprint) {
+                if !tried.insert(resolved.fingerprint.clone()) {
                     continue;
                 }
-                tried.push(resolved.fingerprint.clone());
 
                 let verifies = |key: &Key<PublicParts, UnspecifiedRole>| {
                     if is_revocation {
@@ -965,13 +1037,17 @@ pub fn certifications_with_agent(
         }
     }
     for (fingerprint, indices) in judged {
-        let mut verdicts: Vec<(&Signature, Standing)> = Vec::new();
+        let mut verdicts: HashMap<*const Signature, Standing> = HashMap::new();
         if let Ok(certifier) = store.lookup_ref(&fingerprint) {
-            let mut uas: Vec<usize> = indices.iter().map(|&i| sources[i].0).collect();
-            uas.sort_unstable();
-            uas.dedup();
-            for ua in uas {
-                verdicts.extend(standing(&certifier, cert, &userids[ua], now));
+            let mut by_ua: BTreeMap<usize, Vec<&Signature>> = BTreeMap::new();
+            for &i in &indices {
+                let (ua_idx, sig) = sources[i];
+                by_ua.entry(ua_idx).or_default().push(sig);
+            }
+            for (ua, sigs) in by_ua {
+                for (judged_sig, st) in standing_over(&certifier, cert, &userids[ua], &sigs, now) {
+                    verdicts.insert(std::ptr::from_ref(judged_sig), st);
+                }
             }
         }
         for i in indices {
@@ -981,9 +1057,9 @@ pub fn certifications_with_agent(
             // the store afresh, will make of it too.
             out[i].standing = Some(
                 verdicts
-                    .iter()
-                    .find(|(judged, _)| std::ptr::eq(*judged, signature))
-                    .map_or(Standing::Rejected, |(_, standing)| *standing),
+                    .get(&std::ptr::from_ref(signature))
+                    .copied()
+                    .unwrap_or(Standing::Rejected),
             );
         }
     }
@@ -3185,5 +3261,83 @@ mod tests {
             "withdrawing must be refused with the date, before the key is unlocked: {withdrawn:?}"
         );
         assert_eq!(signatures(), 1, "a refusal must sign nothing");
+    }
+
+    #[test]
+    fn certify_refuses_an_unbound_user_id() {
+        let (_dir, store) = scratch();
+        let alice = key("Alice <alice@example.org>");
+        let bob = key("Bob <bob@example.org>");
+        let stapled = bob
+            .insert_packets(vec![Packet::from(sequoia_openpgp::packet::UserID::from(
+                "Stapled <stapled@example.org>",
+            ))])
+            .unwrap()
+            .0;
+        store.insert_secret(&alice).unwrap();
+        store.insert(&stapled).unwrap();
+
+        let mut req =
+            CertifyRequest::new(alice.fingerprint().to_hex(), stapled.fingerprint().to_hex());
+        req.user_ids = vec!["Stapled <stapled@example.org>".to_string()];
+        let err = certify(&store, &req)
+            .expect_err("certify must refuse an unbound user ID")
+            .to_string();
+        assert!(err.contains("not bound"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn verdict_rejects_malformed_trust_signature_regex_without_panicking() {
+        let (_dir, store) = scratch();
+        let alice = key("Alice <alice@example.org>");
+        let bob = key("Bob <bob@example.org>");
+        store.insert_secret(&alice).unwrap();
+        store.insert(&bob).unwrap();
+
+        let mut signer = alice
+            .primary_key()
+            .key()
+            .clone()
+            .parts_into_secret()
+            .unwrap()
+            .into_keypair()
+            .unwrap();
+        let uid = bob.userids().next().unwrap().userid().clone();
+        let builder = SignatureBuilder::new(SignatureType::GenericCertification)
+            .set_trust_signature(1, FULL)
+            .unwrap();
+        // Build a valid-syntax trust-signature regex with alternating concat
+        // and alternation nested past `regex`'s default nest limit (250) so
+        // `Hir` does not flatten it and `RegexSet::from_signature` returns
+        // `Err`. Without `verdict`'s pre-check, `sequoia-wot 0.15.2` panics
+        // on `.expect("internal error")`.
+        let deep_re = format!("{}c{}", "a(b|".repeat(260), ")".repeat(260));
+        let builder = builder.set_regular_expression(&deep_re).unwrap();
+        let bad_tsig = builder
+            .sign_userid_binding(&mut signer, bob.primary_key().key(), &uid)
+            .unwrap();
+        assert!(
+            sequoia_openpgp::regex::RegexSet::from_signature(&bad_tsig).is_err(),
+            "premise: RegexSet::from_signature must return Err on the oversized regex"
+        );
+        let bob_with_bad = bob.insert_packets(bad_tsig).unwrap().0;
+        store.insert(&bob_with_bad).unwrap();
+
+        let listed = certifications(&store, &bob_with_bad).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].standing, Some(Standing::Rejected));
+
+        // `wot::authenticate_all` also passes certifications to sequoia-wot
+        // and must survive the same uncompilable trust-signature regex.
+        let verdicts =
+            crate::wot::authenticate_all(&[&alice, &bob_with_bad], &[alice.fingerprint().to_hex()]);
+        assert_eq!(
+            crate::wot::for_user_id(
+                &verdicts,
+                &bob_with_bad.fingerprint().to_hex(),
+                "Bob <bob@example.org>"
+            ),
+            crate::wot::Authentication::Unknown
+        );
     }
 }

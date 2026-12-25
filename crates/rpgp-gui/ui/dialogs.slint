@@ -1674,21 +1674,6 @@ export component NotepadDialog inherits DialogShell {
                         padding: Theme.s3;
                         spacing: Theme.s1;
                         Text {
-                            // Not what makes the box tall enough, as this used
-                            // to say. Measured on Slint 1.17.1's testing
-                            // backend, the box holds every wrapped line of
-                            // this text and of the signature lines below
-                            // without their bindings, as RevocationBanner
-                            // holds its note without one. That is not true of
-                            // every wrapping text: the Decrypt / Verify result
-                            // does need its width bound, or its box stays one
-                            // line tall. What this binding, and the same one
-                            // on each signature line, do here is make them as
-                            // wide as the whole banner, padding included, so a
-                            // line that runs their full width ends Theme.s3
-                            // past the box's right edge. Left in place until a
-                            // test holds them inside the box.
-                            width: parent.width;
                             // Announced, as Decrypt / Verify's verdict is.
                             accessible-live-region: polite;
                             text: root.result;
@@ -1699,7 +1684,6 @@ export component NotepadDialog inherits DialogShell {
                             wrap: word-wrap;
                         }
                         for signature in root.signatures: Text {
-                            width: parent.width;
                             // The notepad's banner is text rather than pills,
                             // so the SHA-1 caveat rides in the parenthesis
                             // beside the authentication verdict rather than as
@@ -2142,6 +2126,8 @@ export component LifecycleDialog inherits DialogShell {
     /// dialog says which key is about to become public.
     in property <string> key-name;
     in property <string> key-id;
+    /// Active keyserver host/path displayed in the Publish warning.
+    in property <string> keyserver: "keys.openpgp.org";
     /// mode, expiry-index, value, password, reason-index. The reason is
     /// meaningful for mode 4 (revoke a subkey) only.
     callback run(int, string, string, string, int);
@@ -2171,7 +2157,7 @@ export component LifecycleDialog inherits DialogShell {
                       + "keeps working — use this when one subkey's secret is "
                       + "exposed but the primary is not."
                     : "Upload " + root.key-name + " (" + root.key-id + ") to "
-                      + "keys.openpgp.org. This cannot be undone: a keyserver "
+                      + root.keyserver + ". This cannot be undone: a keyserver "
                       + "has no delete, so the key and every user ID on it "
                       + "become public permanently. Only the public half is "
                       + "sent.";
@@ -2317,10 +2303,10 @@ export component LookupDialog inherits DialogShell {
             accessible-live-region: polite;
         }
 
-        // The results scroll and Close does not, as in Sign / Encrypt. Nothing
-        // caps how many a search returns, and in the smallest window the app
-        // allows, a seventh result pushed Close partly out of the card and an
-        // eighth out of reach.
+        // The results scroll and Close does not, as in Sign / Encrypt. A search
+        // can return up to 64 results (`MAX_LOOKUP_CERTS`), and in the smallest
+        // window the app allows, a seventh result pushed Close partly out of
+        // the card and an eighth out of reach.
         if root.results.length > 0: ScrollView {
             min-height: 0px;
             preferred-height: found.preferred-height;

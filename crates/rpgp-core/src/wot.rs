@@ -16,9 +16,10 @@
 //! since it no longer checks the target's status; the workspace Cargo.toml says
 //! why rPGP is held at 0.15.2.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -32,8 +33,10 @@ use sequoia_wot::{CertSynopsis, CertificationSet, Depth, Network};
 ///
 /// `sequoia_wot::store::CertStore::lookup_synopsis_by_fpr` re-validates a
 /// certificate under the policy on every call. Authenticating a certificate
-/// with many User IDs calls it once per User ID, which becomes quadratic in the
-/// User ID count; caching each fingerprint's synopsis once keeps it linear.
+/// with many User IDs calls it once per User ID, so caching each fingerprint's
+/// synopsis once avoids repeated certificate validation (note that
+/// `sequoia-wot`'s own `redges` and `backward_propagate` still scan
+/// certifications and User IDs inside each query).
 struct CachedSynopsisStore<S> {
     inner: S,
     synopses: RefCell<HashMap<Fingerprint, Option<CertSynopsis>>>,
@@ -170,20 +173,66 @@ where
     // anything absent, so the two are indistinguishable to every caller, and
     // building one entry per binding up front only to overwrite it allocated
     // the key twice per certificate on every reload.
-    let roots: Vec<Fingerprint> = roots.iter().filter_map(|r| r.parse().ok()).collect();
+    let mut roots: Vec<Fingerprint> = roots.iter().filter_map(|r| r.parse().ok()).collect();
     if roots.is_empty() {
         return HashMap::new();
     }
+    roots.sort_unstable();
+    roots.dedup();
 
     let policy = crate::policy();
-    let Ok(wot_store) =
-        WotCertStore::from_cert_refs(certs.iter().map(|c| &**c), &policy, SystemTime::now())
-    else {
+    // sequoia-wot 0.15.2 unwraps `RegexSet::from_signature(sig).expect(...)` on
+    // trust signatures inside `Certification::try_from_signature`, panicking if
+    // a signature's regular-expression subpackets fail regex compilation (for
+    // example by exceeding `regex`'s nesting or compiled-size limit). Filter
+    // out any such uncompilable trust signatures before building the WoT store;
+    // the common case where no certificate carries one borrows without cloning.
+    let sanitized: Vec<Cow<'_, Cert>> = certs
+        .iter()
+        .filter_map(|c| {
+            let cert: &Cert = c;
+            if has_uncompilable_trust_regex(cert) {
+                strip_uncompilable_trust_regexes(cert).map(Cow::Owned)
+            } else {
+                Some(Cow::Borrowed(cert))
+            }
+        })
+        .collect();
+    let Ok(wot_store) = WotCertStore::from_cert_refs(
+        sanitized.iter().map(Cow::as_ref),
+        &policy,
+        SystemTime::now(),
+    ) else {
         return HashMap::new();
     };
     let Ok(network) = Network::new(CachedSynopsisStore::new(wot_store), roots.as_slice()) else {
         return HashMap::new();
     };
+
+    // Known issuer primary handles in this store (both full fingerprint and
+    // 64-bit key ID), used to keep dummy/unrecognized third-party certification
+    // packets from defeating the uncertified-certificate and unsigned-UID skip
+    // checks below. `sequoia-wot` only accepts certifications verified by a
+    // stored certificate's primary key.
+    let mut known_fingerprints: HashSet<Fingerprint> = HashSet::with_capacity(certs.len());
+    let mut known_keyids: HashSet<sequoia_openpgp::KeyID> = HashSet::with_capacity(certs.len());
+    for cert in certs {
+        let fpr = cert.fingerprint();
+        known_keyids.insert(sequoia_openpgp::KeyID::from(&fpr));
+        known_fingerprints.insert(fpr);
+    }
+    let has_known_certification =
+        |ua: &sequoia_openpgp::cert::amalgamation::UserIDAmalgamation<'_>| {
+            ua.certifications().any(|sig| {
+                sig.get_issuers()
+                    .iter()
+                    .take(64)
+                    .any(|issuer| match issuer {
+                        KeyHandle::Fingerprint(fpr) => known_fingerprints.contains(fpr),
+                        KeyHandle::KeyID(id) => known_keyids.contains(id),
+                    })
+            })
+        };
 
     // Keyed by binding — (certificate, user ID) — not by certificate.
     //
@@ -199,38 +248,23 @@ where
     for cert in certs {
         let fingerprint = cert.fingerprint();
         // Not asked about at all, a certificate that is not a root and that
-        // nobody else has certified on any of its user IDs. A path to one of
-        // its bindings has to start at a root and reach the certificate
-        // through someone else's certification of it, and sequoia-wot finds
-        // those only among the third-party certifications on its user IDs, so
-        // the answer is Unknown before it is asked. In a typical keyring that
-        // is most certificates, and asking anyway was most of what this
-        // function cost: at five thousand certificates with one user ID
-        // each, one in ten certified, `benches/reload.rs` measures 59 to 62ms
-        // asking about every binding and 23 to 24ms leaving these out, and
-        // review measured 690ms against 130ms with three user IDs each, since
-        // each question validates the whole certificate again.
-        //
-        // Per certificate, not per user ID: a trust signature on one of a
-        // certificate's user IDs makes it an introducer, whose own
-        // self-signature then authenticates its other user IDs, which carry
-        // no certification of their own. And only as sound as what
-        // sequoia-wot reads: a later version that took delegations from
-        // direct-key signatures as well would find paths to certificates this
-        // leaves out, so check `redges` in its store.rs when upgrading it.
-        if !roots.contains(&fingerprint)
-            && cert
-                .userids()
-                .all(|ua| ua.certifications().next().is_none())
+        // nobody in this store appears to have certified on any of its user
+        // IDs. A path to one of its bindings has to start at a root and reach
+        // the certificate through a stored certificate's certification of it,
+        // and sequoia-wot finds those only among the third-party certifications
+        // on its user IDs, so the answer is Unknown before it is asked.
+        if roots.binary_search(&fingerprint).is_err()
+            && cert.userids().all(|ua| !has_known_certification(&ua))
         {
             continue;
         }
         let key = fingerprint.to_hex().to_uppercase();
         for ua in cert.userids() {
-            // Skip User IDs with neither self-signatures nor third-party
-            // certifications: sequoia-wot can never authenticate them, and an
-            // unsigned User ID flood would otherwise cause redundant queries.
-            if ua.certifications().next().is_none() && ua.self_signatures().next().is_none() {
+            // Skip User IDs with neither self-signatures nor certifications
+            // naming any certificate in this store: sequoia-wot can never
+            // authenticate them, and an unsigned User ID flood carrying dummy
+            // certifications would otherwise cause redundant queries.
+            if ua.self_signatures().next().is_none() && !has_known_certification(&ua) {
                 continue;
             }
             let paths = network.authenticate(
@@ -295,6 +329,32 @@ where
     }
 
     result
+}
+
+/// Whether any certification on `cert` carries a trust-signature regular
+/// expression that `sequoia_openpgp::regex::RegexSet::from_signature` fails
+/// to compile.
+fn has_uncompilable_trust_regex(cert: &Cert) -> bool {
+    cert.userids()
+        .flat_map(|ua| ua.certifications())
+        .chain(cert.primary_key().certifications())
+        .any(|sig| {
+            sig.trust_signature().is_some()
+                && sequoia_openpgp::regex::RegexSet::from_signature(sig).is_err()
+        })
+}
+
+/// Copy `cert` without any signature packets whose trust-signature regular
+/// expression fails `RegexSet::from_signature`.
+fn strip_uncompilable_trust_regexes(cert: &Cert) -> Option<Cert> {
+    let packets = cert.clone().into_packets().filter(|p| match p {
+        sequoia_openpgp::Packet::Signature(sig) => {
+            sig.trust_signature().is_none()
+                || sequoia_openpgp::regex::RegexSet::from_signature(sig).is_ok()
+        }
+        _ => true,
+    });
+    Cert::from_packets(packets).ok()
 }
 
 /// What `authenticate_all` has filed under one rendered name of one

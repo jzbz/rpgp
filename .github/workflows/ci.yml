@@ -47,7 +47,7 @@ jobs:
     # These ceilings sit well above a cold-cache build and should never fire.
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -198,7 +198,7 @@ jobs:
       # again, so a key that left one out would restore a tree cargo cannot
       # use, and every run would rebuild it: on 2026-09-07 a macOS job did,
       # 560 crates in twelve minutes, after its image moved to Rust 1.98.
-      - uses: actions/cache/restore@v6
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: cache
         with:
           path: |
@@ -224,7 +224,7 @@ jobs:
       # would only take room from master's. And only when the restore missed:
       # on a hit the entry is already what this job would save. A miss leaves
       # `cache-hit` unset rather than false, hence `!= 'true'`.
-      - uses: actions/cache/save@v6
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: github.ref == 'refs/heads/master' && steps.cache.outputs.cache-hit != 'true'
         with:
           path: |
@@ -259,7 +259,7 @@ jobs:
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -392,7 +392,7 @@ jobs:
           echo "rustc=${v%-}" >> "$GITHUB_OUTPUT"
 
       # Restored and saved as the lint job's is, and for the same reasons.
-      - uses: actions/cache/restore@v6
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: cache
         with:
           path: |
@@ -436,7 +436,7 @@ jobs:
         run: cargo test --workspace --locked
 
       # As in the lint job: only from master, and only when the restore missed.
-      - uses: actions/cache/save@v6
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: github.ref == 'refs/heads/master' && steps.cache.outputs.cache-hit != 'true'
         with:
           path: |
@@ -459,7 +459,7 @@ jobs:
     # workspace selects crypto-rust), so it does not depend on the much larger
     # bet that the GUI stack builds on Windows.
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -484,7 +484,7 @@ jobs:
           echo "rustc=${v%-}" >> "$GITHUB_OUTPUT"
 
       # Restored and saved as the lint job's is, and for the same reasons.
-      - uses: actions/cache/restore@v6
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: cache
         with:
           path: |
@@ -502,7 +502,7 @@ jobs:
         run: cargo test -p rpgp-core --locked
 
       # As in the lint job: only from master, and only when the restore missed.
-      - uses: actions/cache/save@v6
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: github.ref == 'refs/heads/master' && steps.cache.outputs.cache-hit != 'true'
         with:
           path: |
@@ -528,7 +528,7 @@ jobs:
     # fallback and the winit event loop are still unexercised. rpgp is not
     # shipped for Windows on the strength of this.
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -552,7 +552,7 @@ jobs:
           echo "rustc=${v%-}" >> "$GITHUB_OUTPUT"
 
       # Restored and saved as the lint job's is, and for the same reasons.
-      - uses: actions/cache/restore@v6
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: cache
         with:
           path: |
@@ -566,7 +566,7 @@ jobs:
         run: cargo build --workspace --locked
 
       # As in the lint job: only from master, and only when the restore missed.
-      - uses: actions/cache/save@v6
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: github.ref == 'refs/heads/master' && steps.cache.outputs.cache-hit != 'true'
         with:
           path: |
