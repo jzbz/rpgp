@@ -5846,23 +5846,61 @@ fn split_user_id(user_id: &str) -> (&str, &str) {
 /// Up to two letters for the monogram, falling back through name, e-mail and
 /// key ID so a certificate with no user ID still gets a legible circle.
 ///
-/// A word gives the first of its characters that [`display::text`] leaves as
-/// it is. Its first character, whatever it was, used to go in the circle, and
-/// a word that began with an override or a control put there something that
-/// drew nothing, or broke the line.
+/// Parenthesized comments (`Name (comment)`) are skipped when the name has
+/// words outside them, and each word contributes its first visible
+/// alphanumeric character so leading punctuation (such as `(`, `"`, `-`) or
+/// hidden control/bidi characters never appear in the circle. If a name is
+/// nothing but a parenthesized comment, its words are used instead before
+/// falling back to the e-mail address or key ID.
 fn initials(name: &str, email: &str, key_id: &str) -> String {
-    let from_name: String = name
-        .split_whitespace()
-        .filter_map(|word| word.chars().find(|&c| !display::hidden(c)))
-        .take(2)
-        .collect();
+    let take_words = |text: &str| -> String {
+        text.split_whitespace()
+            .filter_map(|word| {
+                word.chars()
+                    .find(|&c| c.is_alphanumeric() && !display::hidden(c))
+            })
+            .take(2)
+            .collect()
+    };
+
+    let from_name = if name.contains('(') {
+        let mut outside = String::with_capacity(name.len());
+        let mut depth = 0usize;
+        for c in name.chars() {
+            match c {
+                '(' => {
+                    if depth == 0 {
+                        outside.push(' ');
+                    }
+                    depth += 1;
+                }
+                ')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        outside.push(' ');
+                    }
+                }
+                _ if depth == 0 => outside.push(c),
+                _ => {}
+            }
+        }
+        let plain = take_words(&outside);
+        if plain.is_empty() {
+            take_words(name)
+        } else {
+            plain
+        }
+    } else {
+        take_words(name)
+    };
+
     if !from_name.is_empty() {
         return from_name.to_uppercase();
     }
     email
         .chars()
         .chain(key_id.chars())
-        .find(|c| c.is_alphanumeric())
+        .find(|&c| c.is_alphanumeric() && !display::hidden(c))
         .map(|c| c.to_uppercase().to_string())
         .unwrap_or_else(|| "?".to_string())
 }
@@ -11901,5 +11939,37 @@ mod tests {
             Arc::ptr_eq(&shared_ref, &lock(&state).all),
             "unchanged agent survey must not trigger Arc::make_mut"
         );
+    }
+
+    #[test]
+    fn initials_skip_comments_and_punctuation() {
+        assert_eq!(
+            initials("Mullvad (code signing)", "admin@mullvad.net", "ABCD"),
+            "M"
+        );
+        assert_eq!(initials("Debian (2025)", "deb@debian.org", "ABCD"), "D");
+        assert_eq!(
+            initials("Alice Smith (work)", "alice@example.org", "ABCD"),
+            "AS"
+        );
+        assert_eq!(
+            initials("Alice (work) Smith", "alice@example.org", "ABCD"),
+            "AS"
+        );
+        assert_eq!(initials("Alice(work)Smith", "", "ABCD"), "AS");
+        assert_eq!(initials("Mullvad (code (v2) signing)", "", "ABCD"), "M");
+        assert_eq!(
+            initials("(code signing)", "admin@mullvad.net", "ABCD"),
+            "CS"
+        );
+        assert_eq!(initials("()", "admin@mullvad.net", "ABCD"), "A");
+        assert_eq!(initials("Alice - Bob", "", "ABCD"), "AB");
+        assert_eq!(initials("\"Alice\" [bot]", "", "ABCD"), "AB");
+        assert_eq!(
+            initials("Mallory \u{202E}gro.elpmaxe@ecila", "", "ABCD"),
+            "MG"
+        );
+        assert_eq!(initials("", "", "deadbeef"), "D");
+        assert_eq!(initials("---", "...", "!!!"), "?");
     }
 }
