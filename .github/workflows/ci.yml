@@ -156,7 +156,7 @@ jobs:
 
       # The newest stable Rust rather than whatever the runner image was built
       # with, which trails a release by a week or two: 1.99.1 three days after
-      # 1.100.0 came out. rust-version, 1.98, is the oldest compiler a build
+      # 1.100.0 came out. rust-version, 1.100, is the oldest compiler a build
       # uses, set by the Flatpak's; this is the newest, so a lint or a break a
       # new release brings shows up here before a contributor meets it, as
       # Azzurro's CI has it through dtolnay/rust-toolchain, which this

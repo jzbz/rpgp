@@ -7,13 +7,13 @@ version = "0.1.7"
 edition = "2024"
 # The newest Rust that every build of the release has, rather than the oldest
 # the source would take. The Flatpak builds with Flathub's rust-stable
-# extension for its runtime, which is the oldest of them: 1.98.0 for 26.08,
+# extension for its runtime, which is the oldest of them: 1.100.1 for 26.08,
 # while GitHub's runners and a developer's rustup are usually a release or two
 # ahead. Cargo's resolver picks dependencies that declare a Rust no newer than
 # this, so it is also how far `cargo update` may move them; raise it when the
 # extension moves, and not past it, or the Flatpak refuses to build. The source
 # itself asks less: let-chains need 1.88, and slint 1.19 declares 1.95.
-rust-version = "1.98"
+rust-version = "1.100"
 license = "MIT"
 repository = "https://github.com/jzbz/rpgp"
 
@@ -27,7 +27,7 @@ rpgp-core = { path = "crates/rpgp-core" }
 # refuses to build without the two `allow-*` opt-ins because RustCrypto is not
 # constant-time everywhere. `compression-bzip2` is deliberately absent: it links
 # the C bzip2 library, and dropping it costs only BZip2-compressed messages.
-sequoia-openpgp = { version = "2.5", default-features = false, features = [
+sequoia-openpgp = { version = "2.6", default-features = false, features = [
     "crypto-rust",
     "allow-experimental-crypto",
     "allow-variable-time-crypto",
