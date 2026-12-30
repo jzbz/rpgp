@@ -76,10 +76,10 @@ zeroize.workspace = true
 raw-window-handle = "0.6"
 
 # Already in the dependency graph via slint's accesskit stack; named here to
-# use prctl and setrlimit directly, and with `net` for src/clipboard.rs to ask
-# whether its connection to the X server is a Unix-domain socket. Uses its
-# linux_raw backend on Linux, so it adds no C dependency, and neither feature
-# adds a crate to Cargo.lock.
+# use setrlimit directly (and check dumpable state in Linux tests), and with
+# `net` for src/clipboard.rs to ask whether its connection to the X server is
+# a Unix-domain socket. Uses its linux_raw backend on Linux, so it adds no C
+# dependency, and neither feature adds a crate to Cargo.lock.
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process", "net"] }
 

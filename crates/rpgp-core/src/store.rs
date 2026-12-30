@@ -34,13 +34,12 @@
 //!
 //! In use, a key is decrypted for the span of a single operation and dropped.
 //! Sequoia holds it sealed in RAM even while unlocked and zeroes it on drop,
-//! and on Linux the GUI process refuses core dumps and debugger attach (see
-//! `rpgp-gui`'s `hardening` module; on macOS the attach half comes from the
-//! hardened runtime the release is codesigned with, in
-//! `packaging/macos-sign.sh`, and on Windows the process refuses neither).
-//! None of that is a privilege boundary: key material does pass through this
-//! process, so root — or anything holding `CAP_SYS_PTRACE` — can still read
-//! it.
+//! and on Unix the GUI process zeroes `RLIMIT_CORE` to refuse core dumps (see
+//! `rpgp-gui`'s `hardening` module; debugger attach is left to Yama
+//! `ptrace_scope` on Linux and to the signed bundle's hardened runtime on
+//! macOS, while on Windows the process refuses neither). None of that is a
+//! privilege boundary: key material does pass through this process, so root —
+//! or anything holding `CAP_SYS_PTRACE` — can still read it.
 //!
 //! `sequoia-keystore` is not the fix it appears to be, which is why this is
 //! still the design. Its default IPC policy silently degrades to a thread in

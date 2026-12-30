@@ -96,10 +96,11 @@ impl VerifyResult {
 /// its passphrase. This half took a plain `String` and so left the caller's
 /// copy — the only copy, since nothing here duplicates it — in freed memory
 /// after the message was written. Defence in depth rather than a fix for a
-/// reachable bug, on Linux at least: reading it needs the address space, which
-/// the GUI's `harden` closes there to `ptrace` and core dumps. On Windows
-/// `harden` closes neither, and a process running as the same user can read
-/// it.
+/// reachable bug: reading it needs the address space, which on Unix the GUI's
+/// `harden` keeps out of core dumps (and Yama `ptrace_scope` on Linux or the
+/// hardened runtime on signed macOS builds keeps from same-user debuggers). On
+/// Windows `harden` closes neither, and a process running as the same user can
+/// read it.
 pub fn encrypt(
     recipients: &[Cert],
     passwords: &[Zeroizing<String>],

@@ -860,18 +860,23 @@ That sealing does not survive a *complete* read of the address space, because
 the key it is sealed with lives in that same space. What rPGP does about that
 differs by platform, and the gap is wide enough to spell out:
 
-**Linux.** The process is marked non-dumpable. That suppresses the core dump and
-also revokes `ptrace`, including from another process of the same user, so `gdb`
-will not attach and a crash leaves nothing in `coredumpctl`.
+**Linux.** `RLIMIT_CORE` is set to zero, which suppresses classic core dumps
+and makes `systemd-coredump` skip storing a core in `coredumpctl`. The process
+deliberately does *not* set `PR_SET_DUMPABLE` to zero: clearing the dumpable
+flag makes `/proc/<pid>/root` unreadable by non-root processes, causing
+`xdg-desktop-portal` to deny every portal request (system dark/light theme and
+file pickers alike). Same-user debugger attach is therefore left to the
+kernel's Yama `ptrace_scope` (enabled by default on most distributions, which
+blocks non-ancestor `ptrace` without breaking portals), and a non-systemd
+`core_pattern` pipe handler that ignores `RLIMIT_CORE` is not blocked.
 
-**macOS.** `RLIMIT_CORE` is set, though that half has not been tested — the
-hardening tests are Linux-only. There is no equivalent of the non-dumpable flag,
-so debugger attach is denied at signing time rather than by the process itself:
-the released bundle is codesigned with the hardened runtime and no entitlements
-file, so it carries no `get-task-allow` and `task_for_pid` fails for a debugger
-run by the same user. `packaging/macos-sign.sh` is what applies it. A macOS
-binary you built yourself is unsigned and gets none of that — assume a debugger
-can attach to that one.
+**macOS.** `RLIMIT_CORE` is set to zero as on Linux. There is no equivalent of
+`PR_SET_DUMPABLE`, so debugger attach is denied at signing time rather than by
+the process itself: the released bundle is codesigned with the hardened runtime
+and no entitlements file, so it carries no `get-task-allow` and `task_for_pid`
+fails for a debugger run by the same user. `packaging/macos-sign.sh` is what
+applies it. A macOS binary you built yourself is unsigned and gets none of that
+— assume a debugger can attach to that one.
 
 **Windows.** Nothing. The process sets no core-dump limit there and refuses no
 debugger, and nothing else in rPGP stands in for either, so a process running
@@ -919,10 +924,9 @@ whatever the mouse selects in the primary selection. rPGP's passphrase fields
 refuse copy and cut, and a click only focuses them: the mouse does not select
 in them.
 
-Set `RPGP_ALLOW_DEBUG=1` to turn off what the process does itself, the
-core-dump limit and on Linux the non-dumpable flag, when you need a backtrace.
-It cannot lift the hardened runtime a signed macOS bundle carries, and on
-Windows there is nothing for it to turn off.
+Set `RPGP_ALLOW_DEBUG=1` to leave the core-dump limit alone on Linux and macOS
+when you need a core dump. It cannot lift the hardened runtime a signed macOS
+bundle carries, and on Windows there is nothing for it to turn off.
 
 None of this is a privilege boundary. Key material passes through the GUI
 process, so root, or anything holding `CAP_SYS_PTRACE`, can still read it while
